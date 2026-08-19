@@ -1,0 +1,1810 @@
+/**
+ * @dsh-external/dsh-project-hub — client 面板（sidebar.footer.action slot）。
+ * 🌊 金鱼娘·皇家档案馆 (Royal Archival Portfolio Edition):
+ *  - 融入深海女仆工坊原生古典艺术饰条与皇室纹章（Gold Crest / Archival Ribbon）
+ *  - 欧式羊皮纸与古籍卷宗卡片布局，打破标准 CRUD 工具感
+ *  - 维多利亚古典花体排版（Cinzel / Bodoni / Georgia / 仿宋）
+ *  - 沉金火漆印章状态系统（Wax Seals）与流金沙漏时间线
+ *  - 左右分栏“项目陈列室 (Cabinet of Curiosities)”画廊沉浸感
+ */
+import * as React from 'react'
+import type { SlotsService } from '@deepseek-ai/dsh-client-ui-slots'
+
+type ClientContext = {
+  slots: SlotsService
+}
+
+export const inject = ['slots']
+
+const API = '/dsh-project-hub/api'
+
+// 引入金鱼娘主题同源的精致纹章与蕾丝 Base64
+const ROYAL_CREST = 'data:image/webp;base64,UklGRpYqAABXRUJQVlA4WAoAAAAQAAAACwEAeAAAQUxQSGgKAAABwEZb27FJkq77ft6MjFRURhbS2Sjbtm3b7J4p27Zt27aRKtvtziw79d7Pff0Ifd/zPm/Uv5mImAA0XAAMWmjDPQ474YT/2WXbRUYOQKdFUEHvWLQIio6tM7f/ecOtdj1w/4M3GD0ACEhfgfVu+3gKu7TvPnzusm0WaEXHEFR6OaJB0bFt5GpHXfbu37/8gZ1///7tS0AlNcHQe9nRY4zRnZ1O++yFozafpwCAEKS3oqEIANAy946nPPreg=='
+
+interface ProgressEntry {
+  id: string
+  at: string
+  kind: 'manual' | 'auto-archive'
+  source?: string
+  sessionId?: string
+  text: string
+}
+
+interface Project {
+  id: string
+  name: string
+  description: string
+  status: 'idea' | 'active' | 'paused' | 'done'
+  progress: number
+  workspaces: string[]
+  createdAt: string
+  updatedAt: string
+  log: ProgressEntry[]
+}
+
+interface Unassigned {
+  sessionId: string
+  title: string
+  workspace?: string
+  at: string
+}
+
+interface Workspace {
+  id: string
+  path: string
+  title: string
+}
+
+const STATUS_CONFIG: Record<string, { label: string; seal: string; title: string; color: string; bg: string; border: string }> = {
+  idea: {
+    label: '构想', seal: '✨', title: '星芒·初生灵感',
+    color: '#93a7d8', bg: 'rgba(147, 167, 216, 0.12)', border: 'rgba(147, 167, 216, 0.35)'
+  },
+  active: {
+    label: '进行', seal: '⚜️', title: '皇家·全力督办',
+    color: '#eed299', bg: 'rgba(238, 210, 153, 0.16)', border: 'rgba(211, 180, 119, 0.65)'
+  },
+  paused: {
+    label: '静止', seal: '⏳', title: '沙漏·暂时封存',
+    color: '#e2a85e', bg: 'rgba(226, 168, 94, 0.14)', border: 'rgba(226, 168, 94, 0.45)'
+  },
+  done: {
+    label: '达成', seal: '👑', title: '桂冠·圆满陈列',
+    color: '#7ee7c9', bg: 'rgba(126, 231, 201, 0.14)', border: 'rgba(126, 231, 201, 0.45)'
+  },
+}
+
+async function api(path: string, body?: unknown): Promise<any> {
+  const res = await fetch(API + path, body === undefined
+    ? { method: 'GET' }
+    : { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })
+  const data = await res.json().catch(() => ({}))
+  if (!data.ok) throw new Error(data.error || '请求失败')
+  return data
+}
+
+function timeAgo(iso: string): string {
+  const diff = Date.now() - new Date(iso).getTime()
+  const sec = Math.floor(diff / 1000)
+  if (sec < 60) return '片刻前'
+  const min = Math.floor(sec / 60)
+  if (min < 60) return `${min} 分钟前`
+  const hr = Math.floor(min / 60)
+  if (hr < 24) return `${hr} 小时前`
+  const day = Math.floor(hr / 24)
+  if (day < 30) return `${day} 天前`
+  return iso.slice(0, 10)
+}
+
+function ensureStyles(): void {
+  const ID = 'dsh-project-hub-royal-archive-styles'
+  if (document.getElementById(ID)) return
+  const s = document.createElement('style')
+  s.id = ID
+  s.textContent = `
+    /* ─── 沉浸式皇家档案馆背景 ─── */
+    .dsh-ph-overlay {
+      --gold-100: #fff9e6;
+      --gold-200: #eed299;
+      --gold-400: #c5a468;
+      --gold-600: #9e7532;
+      --navy-950: #060e24;
+      --navy-900: #0a163a;
+      --navy-850: #0f1f4d;
+      --navy-800: #152a65;
+      --porcelain: #f8f6f0;
+
+      position: fixed; inset: 0; z-index: 99999;
+      background:
+        radial-gradient(ellipse at 50% 0%, rgba(30, 56, 126, 0.4) 0%, transparent 60%),
+        radial-gradient(circle at 10% 90%, rgba(20, 36, 80, 0.5) 0%, transparent 50%),
+        linear-gradient(180deg, #07102b 0%, #040918 100%);
+      color: var(--porcelain);
+      font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Songti SC", "Hiragino Mincho ProN", serif;
+      display: flex; flex-direction: column; opacity: 0; transform: scale(0.995);
+      transition: opacity 0.3s cubic-bezier(0.16, 1, 0.3, 1), transform 0.3s cubic-bezier(0.16, 1, 0.3, 1);
+      box-sizing: border-box;
+      overflow: hidden;
+    }
+    .dsh-ph-overlay.open { opacity: 1; transform: scale(1); }
+    .dsh-ph-overlay * { box-sizing: border-box; }
+
+    /* 顶部与底部的古典花纹装饰栏 */
+    .dsh-ph-overlay::before {
+      content: ''; position: absolute; top: 0; left: 0; right: 0; height: 3px; z-index: 100;
+      background: linear-gradient(90deg, transparent 0%, #9e7532 20%, #eed299 50%, #9e7532 80%, transparent 100%);
+      box-shadow: 0 0 14px rgba(238, 210, 153, 0.6);
+    }
+
+    /* ─── 皇家档案馆顶部条 ─── */
+    .dsh-ph-nav {
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 16px 36px;
+      background: rgba(10, 22, 58, 0.75);
+      border-bottom: 1px solid rgba(225, 207, 170, 0.2);
+      backdrop-filter: blur(16px);
+      box-shadow: 0 4px 30px rgba(0, 0, 0, 0.4);
+      flex-shrink: 0; position: relative;
+    }
+    .dsh-ph-brand { display: flex; align-items: center; gap: 16px; }
+    .dsh-ph-crest {
+      width: 42px; height: 42px; border-radius: 50%;
+      background: radial-gradient(circle at 35% 30%, #fff7e0, #c5a468 60%, #855f20);
+      display: flex; align-items: center; justify-content: center;
+      font-size: 22px; color: #07102b; border: 1.5px solid #fff5d7;
+      box-shadow: 0 0 16px rgba(238, 210, 153, 0.5), inset 0 2px 2px rgba(255, 255, 255, 0.8);
+    }
+    .dsh-ph-title-box { display: flex; flex-direction: column; }
+    .dsh-ph-title {
+      font-family: Georgia, 'Times New Roman', 'Songti SC', 'Source Han Serif SC', serif;
+      font-size: 20px; font-weight: 700; color: #fffdf8; letter-spacing: 0.08em;
+      text-shadow: 0 2px 8px rgba(0, 0, 0, 0.6);
+    }
+    .dsh-ph-subtitle {
+      font-size: 11px; color: #9ab0da; letter-spacing: 0.05em; margin-top: 1px;
+      font-family: -apple-system, sans-serif;
+    }
+
+    /* ─── 欧式按钮与操作体系 ─── */
+    .dsh-ph-btn {
+      padding: 8px 18px; border-radius: 6px; font-size: 13px; font-weight: 600;
+      font-family: Georgia, 'Times New Roman', 'Songti SC', serif;
+      border: 1px solid rgba(225, 207, 170, 0.35);
+      background: rgba(18, 35, 78, 0.7); color: #f8f6f0;
+      cursor: pointer; display: inline-flex; align-items: center; gap: 8px;
+      box-shadow: 0 2px 8px rgba(0, 0, 0, 0.25), inset 0 1px 0 rgba(255, 255, 255, 0.1);
+      transition: all 0.2s cubic-bezier(0.16, 1, 0.3, 1);
+    }
+    .dsh-ph-btn:hover {
+      background: rgba(30, 56, 126, 0.85); border-color: rgba(238, 210, 153, 0.8);
+      color: #fff; transform: translateY(-1px);
+      box-shadow: 0 4px 16px rgba(225, 191, 124, 0.25), inset 0 1px 0 rgba(255, 255, 255, 0.25);
+    }
+    .dsh-ph-btn:active { transform: translateY(0); }
+
+    /* 鎏金烫印立项按钮 */
+    .dsh-ph-btn-primary {
+      background: linear-gradient(135deg, #fff2d1 0%, #d8b87e 40%, #a87f39 100%);
+      border: 1px solid #ffffff; color: #08112e !important; font-weight: 800;
+      box-shadow: 0 4px 16px rgba(197, 164, 104, 0.5), inset 0 1px 2px #ffffff;
+      text-shadow: 0 1px 0 rgba(255, 255, 255, 0.4);
+    }
+    .dsh-ph-btn-primary:hover {
+      background: linear-gradient(135deg, #ffffff 0%, #eed299 50%, #be914b 100%);
+      box-shadow: 0 6px 22px rgba(238, 210, 153, 0.8);
+    }
+
+    .dsh-ph-btn-icon {
+      width: 34px; height: 34px; padding: 0; justify-content: center;
+      border-radius: 50%; font-size: 14px;
+    }
+    .dsh-ph-btn-close:hover {
+      background: rgba(180, 40, 40, 0.35); border-color: #f87171; color: #fca5a5;
+    }
+
+    /* ─── 主陈列区布局 ─── */
+    .dsh-ph-layout {
+      flex: 1; overflow: hidden; display: flex;
+    }
+
+    /* 左侧工坊档案馆目录 (Cabinet Sidebar) */
+    .dsh-ph-aside {
+      width: 280px; flex-shrink: 0; overflow-y: auto;
+      background: rgba(7, 16, 42, 0.65);
+      border-right: 1px solid rgba(225, 207, 170, 0.18);
+      display: flex; flex-direction: column; padding: 24px 20px;
+      backdrop-filter: blur(12px);
+    }
+    .dsh-ph-aside-title {
+      font-size: 11px; font-weight: 700; color: #eed299; letter-spacing: 0.12em;
+      text-transform: uppercase; margin-bottom: 12px; font-family: Georgia, serif;
+      display: flex; align-items: center; justify-content: space-between;
+    }
+    .dsh-ph-menu { display: flex; flex-direction: column; gap: 4px; }
+    .dsh-ph-menu-item {
+      padding: 10px 14px; border-radius: 8px; font-size: 13px; font-weight: 500;
+      color: #9ab0da; background: transparent; border: 1px solid transparent;
+      cursor: pointer; display: flex; align-items: center; justify-content: space-between;
+      transition: all 0.18s ease; font-family: Georgia, 'Songti SC', serif;
+    }
+    .dsh-ph-menu-item:hover {
+      color: #fff; background: rgba(225, 207, 170, 0.08); border-color: rgba(225, 207, 170, 0.15);
+    }
+    .dsh-ph-menu-item.active {
+      background: linear-gradient(90deg, rgba(197, 164, 104, 0.22) 0%, rgba(197, 164, 104, 0.05) 100%);
+      border-color: rgba(238, 210, 153, 0.45); color: #eed299; font-weight: 700;
+      box-shadow: inset 3px 0 0 #eed299;
+    }
+    .dsh-ph-badge {
+      font-size: 10px; padding: 2px 7px; border-radius: 10px;
+      background: rgba(225, 207, 170, 0.12); color: #b5c1dd;
+    }
+    .dsh-ph-menu-item.active .dsh-ph-badge {
+      background: #c5a468; color: #07102b; font-weight: 700;
+    }
+
+    /* 左侧底部档案概览统计 */
+    .dsh-ph-aside-stats {
+      margin-top: auto; flex-shrink: 0; padding: 18px 14px; border-radius: 10px;
+      background: rgba(14, 28, 70, 0.5); border: 1px solid rgba(225, 207, 170, 0.15);
+    }
+    .dsh-ph-aside-stat-row {
+      display: flex; justify-content: space-between; font-size: 12px; color: #9ab0da;
+      margin-bottom: 6px; font-family: Georgia, serif;
+    }
+    .dsh-ph-aside-stat-row:last-child { margin-bottom: 0; }
+    .dsh-ph-aside-stat-val { font-weight: 700; color: #eed299; }
+
+    /* 右侧卷轴展示主体 (The Exhibition Gallery) */
+    .dsh-ph-content {
+      flex: 1; min-width: 0; overflow-y: auto; padding: 30px 42px 60px;
+      display: flex; flex-direction: column;
+    }
+    .dsh-ph-content-header {
+      display: flex; align-items: center; justify-content: space-between;
+      margin-bottom: 28px; gap: 20px;
+    }
+    .dsh-ph-view-title {
+      font-family: Georgia, 'Times New Roman', 'Songti SC', serif;
+      font-size: 22px; font-weight: 700; color: #fffdf8; letter-spacing: 0.04em;
+    }
+    .dsh-ph-search-bar {
+      position: relative; width: 280px;
+    }
+    .dsh-ph-search-input {
+      width: 100%; padding: 8px 14px 8px 34px; border-radius: 6px;
+      border: 1px solid rgba(225, 207, 170, 0.25); background: rgba(9, 19, 51, 0.7);
+      color: #f8f6f0; font-size: 13px; outline: none; transition: all 0.2s;
+    }
+    .dsh-ph-search-input:focus {
+      border-color: #eed299; background: rgba(14, 28, 70, 0.95);
+      box-shadow: 0 0 14px rgba(225, 191, 124, 0.3);
+    }
+    .dsh-ph-search-icon {
+      position: absolute; left: 11px; top: 50%; transform: translateY(-50%);
+      color: #eed299; font-size: 13px; opacity: 0.75; pointer-events: none;
+    }
+
+    /* ─── 古典典藏卡片网格 ─── */
+    .dsh-ph-grid {
+      display: grid; grid-template-columns: repeat(auto-fill, minmax(340px, 1fr)); gap: 24px;
+    }
+    .dsh-ph-card {
+      background:
+        linear-gradient(135deg, rgba(20, 40, 95, 0.45) 0%, rgba(9, 20, 52, 0.6) 100%);
+      border: 1px solid rgba(225, 207, 170, 0.22);
+      border-radius: 12px; padding: 24px; cursor: pointer;
+      display: flex; flex-direction: column; justify-content: space-between; position: relative;
+      backdrop-filter: blur(10px);
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.3), inset 0 0 0 1px rgba(255, 255, 255, 0.04);
+      transition: all 0.25s cubic-bezier(0.16, 1, 0.3, 1);
+    }
+    /* 卡片四角微型金饰印记 */
+    .dsh-ph-card::before {
+      content: '⚜'; position: absolute; top: 8px; right: 10px;
+      font-size: 10px; color: rgba(225, 207, 170, 0.25); pointer-events: none;
+      transition: all 0.2s;
+    }
+    .dsh-ph-card:hover {
+      transform: translateY(-5px);
+      background: linear-gradient(135deg, rgba(28, 54, 125, 0.65) 0%, rgba(13, 28, 72, 0.8) 100%);
+      border-color: rgba(238, 210, 153, 0.7);
+      box-shadow: 0 16px 40px rgba(2, 6, 20, 0.65), 0 0 18px rgba(225, 191, 124, 0.25);
+    }
+    .dsh-ph-card:hover::before { color: #eed299; }
+
+    .dsh-ph-card-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; margin-bottom: 12px; }
+    .dsh-ph-card-id {
+      font-family: Georgia, serif; font-size: 11px; font-weight: 700;
+      color: #eed299; letter-spacing: 0.1em;
+    }
+    .dsh-ph-seal-tag {
+      font-size: 11px; font-weight: 600; padding: 3px 10px; border-radius: 4px;
+      display: inline-flex; align-items: center; gap: 5px;
+      font-family: Georgia, 'Songti SC', serif;
+    }
+
+    .dsh-ph-card-title {
+      font-family: Georgia, 'Times New Roman', 'Songti SC', 'Source Han Serif SC', serif;
+      font-size: 18px; font-weight: 700; color: #fffdf8; line-height: 1.4; margin-top: 4px;
+    }
+    .dsh-ph-card-desc {
+      font-size: 13px; color: #9ab0da; line-height: 1.6; margin: 8px 0 20px;
+      display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+      min-height: 42px; font-family: -apple-system, sans-serif;
+    }
+
+    /* 沉金质感流光进度 */
+    .dsh-ph-progress-box { margin-top: auto; }
+    .dsh-ph-progress-info {
+      display: flex; justify-content: space-between; font-size: 11px; color: #9ab0da;
+      margin-bottom: 6px; font-family: Georgia, serif;
+    }
+    .dsh-ph-track {
+      height: 6px; border-radius: 3px; background: rgba(5, 12, 34, 0.8);
+      border: 1px solid rgba(225, 207, 170, 0.2); overflow: hidden; position: relative;
+    }
+    .dsh-ph-fill {
+      height: 100%; border-radius: 2px;
+      background: linear-gradient(90deg, #855f20 0%, #c5a468 50%, #fff4d1 100%);
+      box-shadow: 0 0 10px rgba(238, 210, 153, 0.7);
+      transition: width 0.35s ease;
+    }
+    .dsh-ph-card-foot {
+      display: flex; align-items: center; justify-content: space-between;
+      margin-top: 14px; padding-top: 12px; border-top: 1px solid rgba(225, 207, 170, 0.12);
+      font-size: 11px; color: #788eb5;
+    }
+    .dsh-ph-ws-chips { display: flex; gap: 5px; flex-wrap: wrap; }
+    .dsh-ph-ws-chip-sm {
+      padding: 2px 7px; border-radius: 4px;
+      background: rgba(225, 207, 170, 0.08); border: 1px solid rgba(225, 207, 170, 0.18);
+      color: #eed299; font-size: 10px; max-width: 120px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    }
+
+    /* ─── 项目典藏卷轴详情 (Archival Scroll Dossier) ─── */
+    .dsh-ph-dossier { max-width: 900px; margin: 0 auto; width: 100%; }
+    .dsh-ph-dossier-panel {
+      background:
+        radial-gradient(ellipse at 50% 0%, rgba(28, 54, 125, 0.4) 0%, transparent 70%),
+        linear-gradient(180deg, rgba(14, 28, 70, 0.85) 0%, rgba(8, 18, 48, 0.95) 100%);
+      border: 1px solid rgba(225, 207, 170, 0.35);
+      border-radius: 14px; padding: 36px 40px; backdrop-filter: blur(16px);
+      box-shadow: 0 14px 44px rgba(0, 0, 0, 0.5), inset 0 0 0 1px rgba(255, 255, 255, 0.05);
+      position: relative;
+    }
+    .dsh-ph-dossier-head {
+      display: flex; justify-content: space-between; align-items: flex-start; gap: 20px;
+      padding-bottom: 24px; border-bottom: 1px solid rgba(225, 207, 170, 0.2); margin-bottom: 26px;
+    }
+    .dsh-ph-dossier-title-edit {
+      font-family: Georgia, 'Times New Roman', 'Songti SC', 'Source Han Serif SC', serif;
+      font-size: 24px; font-weight: 700; color: #fffdf8; background: transparent;
+      border: 1px solid transparent; border-radius: 6px; padding: 4px 8px; margin: -4px -8px; width: 100%;
+      outline: none; transition: all 0.2s;
+    }
+    .dsh-ph-dossier-title-edit:focus {
+      background: rgba(9, 18, 48, 0.9); border-color: #eed299;
+      box-shadow: 0 0 12px rgba(225, 207, 170, 0.3);
+    }
+    .dsh-ph-meta-line { font-size: 12px; color: #8a9fc4; margin-top: 6px; }
+
+    .dsh-ph-form-grid {
+      display: grid; grid-template-columns: 1fr 1fr; gap: 24px; margin-bottom: 24px;
+    }
+    .dsh-ph-field-lbl {
+      font-size: 12px; font-weight: 700; color: #eed299; margin-bottom: 7px; display: block;
+      font-family: Georgia, serif; letter-spacing: 0.04em;
+    }
+    .dsh-ph-control {
+      width: 100%; padding: 10px 14px; border-radius: 6px;
+      border: 1px solid rgba(225, 207, 170, 0.28);
+      background: rgba(8, 18, 48, 0.8); color: #f8f6f0; font-size: 13px; outline: none;
+      transition: all 0.18s;
+    }
+    .dsh-ph-control:focus {
+      border-color: #eed299; background: rgba(12, 25, 66, 0.95);
+      box-shadow: 0 0 12px rgba(225, 207, 170, 0.3);
+    }
+    .dsh-ph-textarea { min-height: 90px; resize: vertical; line-height: 1.6; }
+
+    /* 滑块与刻度 */
+    .dsh-ph-range-row { display: flex; align-items: center; gap: 14px; }
+    .dsh-ph-range {
+      flex: 1; -webkit-appearance: none; appearance: none; height: 6px; border-radius: 3px;
+      background: rgba(4, 10, 30, 0.85); border: 1px solid rgba(225, 207, 170, 0.25);
+      outline: none; cursor: pointer;
+    }
+    .dsh-ph-range::-webkit-slider-thumb {
+      -webkit-appearance: none; appearance: none; width: 18px; height: 18px; border-radius: 50%;
+      background: radial-gradient(circle at 35% 35%, #fffdf8, #c5a468);
+      cursor: pointer; box-shadow: 0 0 12px rgba(238, 210, 153, 0.85);
+      border: 2px solid #fff; transition: transform 0.1s;
+    }
+    .dsh-ph-range::-webkit-slider-thumb:hover { transform: scale(1.15); }
+    .dsh-ph-range-val {
+      font-size: 16px; font-weight: 700; color: #eed299; width: 46px; text-align: right;
+      font-family: Georgia, serif;
+    }
+
+    .dsh-ph-shortcuts { display: flex; gap: 6px; margin-top: 8px; }
+    .dsh-ph-sc-btn {
+      padding: 3px 8px; font-size: 11px; border-radius: 4px;
+      border: 1px solid rgba(225, 207, 170, 0.2);
+      background: rgba(225, 207, 170, 0.06); color: #9ab0da; cursor: pointer;
+      font-family: Georgia, serif;
+    }
+    .dsh-ph-sc-btn:hover {
+      background: rgba(197, 164, 104, 0.25); color: #eed299; border-color: #eed299;
+    }
+
+    /* 工作区多选药丸 */
+    .dsh-ph-ws-wrap { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 6px; }
+    .dsh-ph-ws-pill {
+      padding: 6px 13px; border-radius: 6px; border: 1px solid rgba(225, 207, 170, 0.22);
+      background: rgba(8, 18, 48, 0.65); color: #9ab0da; font-size: 12px; cursor: pointer;
+      display: inline-flex; align-items: center; gap: 6px; transition: all 0.18s;
+    }
+    .dsh-ph-ws-pill:hover { border-color: rgba(225, 207, 170, 0.45); color: #fff; }
+    .dsh-ph-ws-pill.checked {
+      background: rgba(197, 164, 104, 0.25); border-color: #eed299; color: #fff5d7; font-weight: 700;
+      box-shadow: 0 0 12px rgba(197, 164, 104, 0.3);
+    }
+
+    /* 进展印记时间线 (The Chronology) */
+    .dsh-ph-timeline-box { margin-top: 36px; }
+    .dsh-ph-timeline-title {
+      font-family: Georgia, 'Times New Roman', 'Songti SC', serif;
+      font-size: 16px; font-weight: 700; color: #eed299; margin-bottom: 18px;
+      display: flex; align-items: center; justify-content: space-between;
+    }
+    .dsh-ph-composer { display: flex; gap: 10px; margin-bottom: 24px; }
+
+    .dsh-ph-stream {
+      position: relative; padding-left: 24px; display: flex; flex-direction: column; gap: 16px;
+    }
+    .dsh-ph-stream::before {
+      content: ''; position: absolute; left: 8px; top: 6px; bottom: 6px; width: 2px;
+      background: linear-gradient(180deg, rgba(238, 210, 153, 0.5), rgba(225, 207, 170, 0.05));
+    }
+    .dsh-ph-entry {
+      position: relative; background: rgba(9, 20, 52, 0.6);
+      border: 1px solid rgba(225, 207, 170, 0.16);
+      border-radius: 8px; padding: 15px 18px; transition: all 0.18s;
+    }
+    .dsh-ph-entry:hover {
+      background: rgba(15, 32, 78, 0.85); border-color: rgba(225, 207, 170, 0.4);
+    }
+    .dsh-ph-node-dot {
+      position: absolute; left: -21px; top: 18px; width: 10px; height: 10px; border-radius: 50%;
+      background: #eed299; border: 2px solid #060e24; box-shadow: 0 0 0 2px rgba(225, 207, 170, 0.4);
+    }
+    .dsh-ph-node-dot.auto {
+      background: #7ee7c9; box-shadow: 0 0 0 2px rgba(126, 231, 201, 0.4);
+    }
+    .dsh-ph-entry-head {
+      display: flex; justify-content: space-between; font-size: 11px; color: #788eb5; margin-bottom: 5px;
+    }
+    .dsh-ph-entry-source {
+      color: #eed299; font-weight: 600; display: inline-flex; align-items: center; gap: 5px;
+      font-family: Georgia, serif;
+    }
+    .dsh-ph-entry-text { font-size: 13px; color: #f8f6f0; line-height: 1.65; word-break: break-word; }
+
+    /* ─── 沉金火漆 Modal 弹窗 ─── */
+    .dsh-ph-modal-mask {
+      position: fixed; inset: 0; z-index: 100000; background: rgba(2, 6, 20, 0.8);
+      backdrop-filter: blur(10px); display: flex; align-items: center; justify-content: center;
+      padding: 20px; opacity: 0; animation: dshPhFadeIn 0.2s forwards;
+    }
+    .dsh-ph-modal-card {
+      width: 100%; max-width: 490px;
+      background:
+        radial-gradient(ellipse at 50% 0%, rgba(30, 56, 126, 0.5) 0%, transparent 80%),
+        linear-gradient(180deg, #0e1e48 0%, #060e24 100%);
+      border: 1px solid rgba(225, 207, 170, 0.45);
+      border-radius: 14px; padding: 28px 32px;
+      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.8), 0 0 24px rgba(225, 191, 124, 0.3);
+      transform: scale(0.96); animation: dshPhPopIn 0.2s forwards;
+    }
+    @keyframes dshPhFadeIn { to { opacity: 1; } }
+    @keyframes dshPhPopIn { to { transform: scale(1); } }
+    .dsh-ph-modal-title {
+      font-family: Georgia, 'Times New Roman', 'Songti SC', serif;
+      font-size: 19px; font-weight: 700; color: #eed299; margin-bottom: 20px; letter-spacing: 0.04em;
+    }
+    .dsh-ph-modal-foot { display: flex; justify-content: flex-end; gap: 12px; margin-top: 24px; }
+
+    /* ─── 典藏 Toast 浮层 ─── */
+    .dsh-ph-toast {
+      position: fixed; bottom: 36px; left: 50%; transform: translateX(-50%) translateY(20px);
+      padding: 11px 24px; border-radius: 8px;
+      background: rgba(10, 22, 58, 0.96);
+      border: 1px solid rgba(225, 207, 170, 0.6);
+      color: #fff4d1; font-size: 13px; font-weight: 600; font-family: Georgia, serif;
+      box-shadow: 0 12px 34px rgba(0, 0, 0, 0.7), 0 0 16px rgba(225, 191, 124, 0.35);
+      z-index: 100001; opacity: 0; pointer-events: none;
+      transition: all 0.25s cubic-bezier(0.16, 1, 0.3, 1); backdrop-filter: blur(14px);
+      display: flex; align-items: center; gap: 10px;
+    }
+    .dsh-ph-toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+
+    /* 空状态 */
+    .dsh-ph-empty { text-align: center; padding: 90px 20px; color: #788eb5; }
+    .dsh-ph-empty-icon { font-size: 52px; margin-bottom: 14px; opacity: 0.85; }
+    .dsh-ph-empty-text { font-size: 16px; color: #eed299; font-weight: 700; font-family: Georgia, serif; }
+
+    /* ═══ 典藏计量司（用量分析页面，样式沿用原插件，仅作用域收进 .dsh-ph-ua）═══ */
+    .dsh-ph-ua { min-width: 0; max-width: 100%; font: 13px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; color: #e7eef8; }
+    .dsh-ph-ua .dsh-ua-toolbar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 14px; color: #9ab0da; }
+    .dsh-ph-ua select, .dsh-ph-ua input { background: #0d1b2e; border: 1px solid #355574; color: #dcecff; border-radius: 5px; padding: 7px; max-width: 100%; }
+    .dsh-ph-ua .dsh-ua-btn { border: 1px solid #355574; background: #142943; color: #dcecff; border-radius: 6px; padding: 7px 11px; cursor: pointer; font-family: Georgia, serif; }
+    .dsh-ph-ua .dsh-ua-btn:hover { background: #1c395d; }
+    .dsh-ph-ua .dsh-ua-kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(125px, 1fr)); gap: 9px; margin-bottom: 14px; }
+    .dsh-ph-ua .dsh-ua-card { background: #0d1b2e; border: 1px solid #203b58; border-radius: 8px; padding: 11px; min-width: 0; overflow: hidden; }
+    .dsh-ph-ua .dsh-ua-card b { font-size: 18px; display: block; color: #fff; }
+    .dsh-ph-ua .dsh-ua-card span { color: #8ea6bf; font-size: 11px; }
+    .dsh-ph-ua .dsh-ua-panel { background: #0d1b2e; border: 1px solid #203b58; border-radius: 8px; margin: 12px 0; overflow: hidden; min-width: 0; }
+    .dsh-ph-ua .dsh-ua-panel h3 { font-size: 13px; margin: 0; padding: 11px 13px; border-bottom: 1px solid #203b58; color: #eed299; font-family: Georgia, serif; }
+    /* 宽内容（53 列热力图、nowrap 表格）只在自己面板里横向滚动，绝不外溢挤压左栏 */
+    .dsh-ph-ua .dsh-ua-panel-body { padding: 12px; overflow-x: auto; }
+    .dsh-ph-ua .dsh-ua-chart { height: 145px; display: flex; align-items: end; gap: 3px; padding: 8px 2px 24px; min-width: 0; }
+    .dsh-ph-ua .dsh-ua-bar { min-width: 5px; flex: 1; background: #39b87f; border-radius: 3px 3px 0 0; position: relative; }
+    .dsh-ph-ua .dsh-ua-bar i { position: absolute; bottom: -20px; left: 50%; transform: translateX(-50%); font-style: normal; font-size: 9px; color: #7089a3; white-space: nowrap; }
+    .dsh-ph-ua .dsh-ua-heat { display: grid; grid-template-columns: repeat(53, minmax(7px, 1fr)); grid-auto-flow: column; grid-template-rows: repeat(7, 11px); gap: 3px; min-width: 530px; }
+    .dsh-ph-ua .dsh-ua-cell { border-radius: 2px; background: #16304a; min-width: 7px; }
+    .dsh-ph-ua .dsh-ua-cell[data-v="1"] { background: #1c5e4c; }
+    .dsh-ph-ua .dsh-ua-cell[data-v="2"] { background: #218866; }
+    .dsh-ph-ua .dsh-ua-cell[data-v="3"] { background: #31b77d; }
+    .dsh-ph-ua .dsh-ua-cell[data-v="4"] { background: #69e3a2; }
+    .dsh-ph-ua .dsh-ua-table { width: 100%; border-collapse: collapse; font-size: 11px; }
+    .dsh-ph-ua .dsh-ua-table th, .dsh-ph-ua .dsh-ua-table td { padding: 7px 8px; text-align: right; border-bottom: 1px solid #1a314a; white-space: nowrap; }
+    .dsh-ph-ua .dsh-ua-table th:first-child, .dsh-ph-ua .dsh-ua-table td:first-child { text-align: left; }
+    .dsh-ph-ua .dsh-ua-table th { color: #92abc4; font-weight: 600; }
+    .dsh-ph-ua .dsh-ua-tree { border-left: 1px solid #294764; margin: 4px 0 0 12px; }
+    .dsh-ph-ua .dsh-ua-node { padding: 6px 9px; border-bottom: 1px solid #18304a; }
+    .dsh-ph-ua .dsh-ua-node strong { cursor: pointer; }
+    .dsh-ph-ua .dsh-ua-node small { color: #8ea6bf; margin-left: 8px; }
+    .dsh-ph-ua .dsh-ua-form { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+    .dsh-ph-ua .dsh-ua-field { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+    .dsh-ph-ua .dsh-ua-field label { font-size: 11px; color: #8ea6bf; }
+    .dsh-ph-ua .dsh-ua-field.full { grid-column: 1 / -1; }
+    .dsh-ph-ua .dsh-ua-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 12px; }
+    .dsh-ph-ua .dsh-ua-muted { color: #8ea6bf; }
+    @media (max-width: 900px) { .dsh-ph-ua .dsh-ua-form { grid-template-columns: 1fr; } }
+
+    /* 左栏计量司分栏与其下的动作按钮 */
+    .dsh-ph-aside-divider {
+      margin: 14px 0 10px; border-top: 1px solid rgba(225, 207, 170, 0.18);
+    }
+    .dsh-ph-aside-actions { display: flex; gap: 8px; margin-top: 10px; }
+    .dsh-ph-aside-actions button {
+      flex: 1; padding: 7px 8px; border-radius: 7px; cursor: pointer;
+      font-size: 11px; font-weight: 600; font-family: Georgia, 'Songti SC', serif;
+      color: #b5c1dd; background: rgba(14, 28, 70, 0.55);
+      border: 1px solid rgba(225, 207, 170, 0.22); transition: all 0.18s ease;
+    }
+    .dsh-ph-aside-actions button:hover { color: #eed299; border-color: rgba(238, 210, 153, 0.5); background: rgba(197, 164, 104, 0.16); }
+    .dsh-ph-aside-actions button:disabled { opacity: 0.55; cursor: default; }
+  `
+  document.head.appendChild(s)
+}
+
+function showToast(msg: string, icon = '⚜️'): void {
+  const t = document.createElement('div')
+  t.className = 'dsh-ph-toast'
+  t.innerHTML = `<span>${icon}</span> <span>${msg}</span>`
+  document.body.appendChild(t)
+  requestAnimationFrame(() => t.classList.add('show'))
+  setTimeout(() => {
+    t.classList.remove('show')
+    setTimeout(() => t.remove(), 300)
+  }, 2200)
+}
+
+export function apply(ctx: ClientContext): void {
+  ensureStyles()
+
+  function ProjectHubButton(): React.ReactElement {
+    const [open, setOpen] = React.useState(false)
+
+    React.useEffect(() => {
+      if (!open) return
+      ensureStyles()
+      const overlay = buildOverlay(() => setOpen(false))
+      document.body.appendChild(overlay)
+      requestAnimationFrame(() => overlay.classList.add('open'))
+
+      const handleKey = (e: KeyboardEvent) => {
+        if (e.key === 'Escape') setOpen(false)
+      }
+      window.addEventListener('keydown', handleKey)
+      return () => {
+        window.removeEventListener('keydown', handleKey)
+        overlay.classList.remove('open')
+        setTimeout(() => overlay.remove(), 200)
+      }
+    }, [open])
+
+    return React.createElement('button', {
+      style: {
+        display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '6px',
+        padding: '6px 12px', border: '1px solid rgba(225, 207, 170, 0.45)', borderRadius: '6px',
+        background: 'rgba(28, 44, 84, 0.85)', color: '#f8f6f0', cursor: 'pointer',
+        fontSize: '12px', fontWeight: 600, width: '100%',
+        fontFamily: "Georgia, 'Times New Roman', 'Songti SC', serif",
+        boxShadow: '0 2px 6px rgba(0, 0, 0, 0.3), inset 0 1px 0 rgba(255, 255, 255, 0.12)',
+        transition: 'all 0.2s ease',
+      } as React.CSSProperties,
+      title: '打开皇家档案馆·项目管理',
+      onClick: () => setOpen(true),
+    }, '⚜️ 项目管理')
+  }
+
+  ctx.effect(() => ctx.slots.inject('sidebar.footer.action', () =>
+    ctx.slots.register({
+      name: 'sidebar.footer.action',
+      id: '@dsh-external/dsh-project-hub-panel',
+      label: () => '项目管理',
+    }, ProjectHubButton),
+  ), '@dsh-external/dsh-project-hub: panel')
+}
+
+// ═══════════════════════════════════════════════════════════════════
+// 典藏计量司 — 用量分析页面
+//
+// host 仍是独立的 @dsh-external/dsh-usage-analytics（/usage-analytics API），
+// 这里只把它原来的三块前端（总览下钻 / 模型定价 / 工作区项目）搬进档案馆面板，
+// 视觉沿用原插件的深蓝仪表盘，未做皇家档案馆化改造。
+// ═══════════════════════════════════════════════════════════════════
+
+const UA_API = '/usage-analytics'
+
+async function uaApi(path: string, init?: RequestInit): Promise<any> {
+  const res = await fetch(UA_API + path, {
+    ...init,
+    headers: { 'content-type': 'application/json', ...(init?.headers || {}) },
+  })
+  const payload = await res.json().catch(() => ({}))
+  if (!res.ok || payload?.ok === false) throw new Error(payload?.error?.message || '计量司接口请求失败')
+  return payload.data
+}
+
+const uaFmt = (v: unknown, digits = 0): string =>
+  Number(v || 0).toLocaleString(undefined, { maximumFractionDigits: digits })
+const uaMoney = (v: unknown, currency = 'USD'): string => `${currency} ${Number(v || 0).toFixed(4)}`
+const uaMetricsText = (m: any): string =>
+  `调用 ${uaFmt(m?.calls)} · Token ${uaFmt(m?.totalTokens)} · 成本 ${uaMoney(m?.cost)}`
+
+function uaBtn(label: string): HTMLButtonElement {
+  const b = document.createElement('button')
+  b.className = 'dsh-ua-btn'
+  b.textContent = label
+  return b
+}
+
+function uaPanel(title: string): { section: HTMLElement; body: HTMLElement } {
+  const section = document.createElement('section')
+  section.className = 'dsh-ua-panel'
+  const h = document.createElement('h3')
+  h.textContent = title
+  section.appendChild(h)
+  const body = document.createElement('div')
+  body.className = 'dsh-ua-panel-body'
+  section.appendChild(body)
+  return { section, body }
+}
+
+function uaField(label: string, control: HTMLElement, full = false): HTMLElement {
+  const f = document.createElement('div')
+  f.className = 'dsh-ua-field' + (full ? ' full' : '')
+  const l = document.createElement('label')
+  l.textContent = label
+  f.append(l, control)
+  return f
+}
+
+function renderUaKpis(el: HTMLElement, m: any): void {
+  el.textContent = ''
+  const rows: Array<[string, string]> = [
+    ['调用次数', uaFmt(m.calls)],
+    ['总 Token', uaFmt(m.totalTokens)],
+    ['输入', uaFmt(m.inputTokens)],
+    ['输出', uaFmt(m.outputTokens)],
+    ['缓存读取', uaFmt(m.cacheReadTokens)],
+    ['缓存写入', uaFmt(m.cacheWriteTokens)],
+    ['推理', uaFmt(m.reasoningTokens)],
+    ['估算费用', uaMoney(m.cost)],
+    ['错误率', (Number(m.errorRate || 0) * 100).toFixed(2) + '%'],
+    ['平均速度', m.avgTokensPerSec == null ? '—' : uaFmt(m.avgTokensPerSec, 2) + ' t/s'],
+    ['峰值上下文', uaFmt(m.contextPeakTokens)],
+    ['平均 TTFT', m.avgTtftMs == null ? '—' : uaFmt(m.avgTtftMs) + ' ms'],
+  ]
+  for (const [label, value] of rows) {
+    const c = document.createElement('div')
+    c.className = 'dsh-ua-card'
+    const b = document.createElement('b')
+    b.textContent = value
+    const sp = document.createElement('span')
+    sp.textContent = label
+    c.append(b, sp)
+    el.appendChild(c)
+  }
+}
+
+function renderUaSummaries(el: HTMLElement, workspaceRows: any[], vendorRows: any[], workspaceModelRows: any[]): void {
+  el.textContent = ''
+  const sets: Array<[string, any[], string]> = [
+    ['工作区总览', workspaceRows || [], 'workspace'],
+    ['供应商总览', vendorRows || [], 'vendor'],
+  ]
+  for (const [title, rows, key] of sets) {
+    const box = document.createElement('div')
+    box.className = 'dsh-ua-card'
+    const heading = document.createElement('span')
+    heading.textContent = title
+    box.appendChild(heading)
+    for (const row of rows.slice(0, 4)) {
+      const line = document.createElement('div')
+      line.style.cssText = 'margin-top:5px;display:flex;justify-content:space-between;gap:8px'
+      const label = document.createElement('span')
+      label.textContent = row[key] || '—'
+      const value = document.createElement('b')
+      value.style.fontSize = '12px'
+      value.textContent = `${uaFmt(row.metrics.totalTokens)} · ${uaMoney(row.metrics.cost)}`
+      line.append(label, value)
+      box.appendChild(line)
+    }
+    el.appendChild(box)
+  }
+  const modelBox = document.createElement('div')
+  modelBox.className = 'dsh-ua-card'
+  const modelTitle = document.createElement('span')
+  modelTitle.textContent = '工作区内模型占比'
+  modelBox.appendChild(modelTitle)
+  const byWorkspace = new Map<string, any[]>()
+  for (const row of workspaceModelRows || []) {
+    const key = row.workspace || '—'
+    if (!byWorkspace.has(key)) byWorkspace.set(key, [])
+    byWorkspace.get(key)!.push(row)
+  }
+  for (const [workspace, rows] of byWorkspace) {
+    const total = rows.reduce((n, row) => n + Number(row.metrics.totalTokens || 0), 0)
+    const line = document.createElement('div')
+    line.style.marginTop = '5px'
+    line.textContent = workspace + ': '
+    rows.slice(0, 4).forEach((row, i) => {
+      if (i) line.append(' · ')
+      const span = document.createElement('span')
+      const pct = total ? (Number(row.metrics.totalTokens || 0) / total) * 100 : 0
+      span.textContent = `${row.model} ${pct.toFixed(1)}%`
+      line.appendChild(span)
+    })
+    modelBox.appendChild(line)
+  }
+  el.appendChild(modelBox)
+}
+
+function renderUaTrend(body: HTMLElement, rows: any[]): void {
+  body.textContent = ''
+  const chart = document.createElement('div')
+  chart.className = 'dsh-ua-chart'
+  const max = Math.max(1, ...rows.map((r) => Number(r.metrics?.calls || 0)))
+  rows.slice(-80).forEach((r) => {
+    const bar = document.createElement('div')
+    bar.className = 'dsh-ua-bar'
+    bar.style.height = `${Math.max(3, (Number(r.metrics?.calls || 0) / max) * 100)}%`
+    bar.title = `${r.date || r.hour || ''} ${uaMetricsText(r.metrics)}`
+    const i = document.createElement('i')
+    i.textContent = String(r.date || r.hour || '').slice(-5)
+    bar.appendChild(i)
+    chart.appendChild(bar)
+  })
+  body.appendChild(chart)
+}
+
+function renderUaHeat(body: HTMLElement, days: any[]): void {
+  body.textContent = ''
+  const map = new Map(days.map((d) => [d.date, d]))
+  const grid = document.createElement('div')
+  grid.className = 'dsh-ua-heat'
+  for (let i = 370; i >= 0; i--) {
+    const date = new Date(Date.now() - i * 86400000).toISOString().slice(0, 10)
+    const value = Number(map.get(date)?.value || 0)
+    const cell = document.createElement('div')
+    cell.className = 'dsh-ua-cell'
+    cell.dataset.v = value === 0 ? '0' : value < 2 ? '1' : value < 5 ? '2' : value < 10 ? '3' : '4'
+    cell.title = `${date} · ${value}`
+    grid.appendChild(cell)
+  }
+  body.appendChild(grid)
+}
+
+function uaTreeNode(node: any, depth: number): HTMLElement {
+  const row = document.createElement('div')
+  row.className = 'dsh-ua-node'
+  row.style.marginLeft = `${Math.min(depth, 5) * 12}px`
+  const strong = document.createElement('strong')
+  strong.textContent = `${node.children?.length ? '▸ ' : '• '}${node.label}`
+  const small = document.createElement('small')
+  small.textContent = uaMetricsText(node.metrics || {})
+  row.append(strong, small)
+  let children: HTMLElement | null = null
+  strong.onclick = () => {
+    if (!node.children?.length) return
+    if (children) {
+      children.remove()
+      children = null
+      strong.textContent = '▸ ' + node.label
+    } else {
+      children = document.createElement('div')
+      children.className = 'dsh-ua-tree'
+      node.children.forEach((c: any) => children!.appendChild(uaTreeNode(c, depth + 1)))
+      row.appendChild(children)
+      strong.textContent = '▾ ' + node.label
+    }
+  }
+  return row
+}
+
+function renderUaTree(body: HTMLElement, nodes: any[]): void {
+  body.textContent = ''
+  if (!nodes?.length) {
+    body.textContent = '暂无数据'
+    return
+  }
+  for (const node of nodes) body.appendChild(uaTreeNode(node, 0))
+}
+
+function renderUaTable(body: HTMLElement, rows: any[]): void {
+  body.textContent = ''
+  const table = document.createElement('table')
+  table.className = 'dsh-ua-table'
+  const headers = ['供应商', '模型', '调用', 'Token', '输入', '输出', '缓存', '推理', '成本']
+  const tr = document.createElement('tr')
+  headers.forEach((h) => {
+    const th = document.createElement('th')
+    th.textContent = h
+    tr.appendChild(th)
+  })
+  table.appendChild(document.createElement('thead')).appendChild(tr)
+  const tb = document.createElement('tbody')
+  ;(rows || []).forEach((r) => {
+    const row = document.createElement('tr')
+    ;[r.vendor || '—', r.model || '—', uaFmt(r.metrics.calls), uaFmt(r.metrics.totalTokens),
+      uaFmt(r.metrics.inputTokens), uaFmt(r.metrics.outputTokens), uaFmt(r.metrics.cacheReadTokens),
+      uaFmt(r.metrics.reasoningTokens), uaMoney(r.metrics.cost)].forEach((v) => {
+      const td = document.createElement('td')
+      td.textContent = String(v)
+      row.appendChild(td)
+    })
+    tb.appendChild(row)
+  })
+  table.appendChild(tb)
+  body.appendChild(table)
+}
+
+function renderUaOverview(host: HTMLElement): void {
+  host.textContent = ''
+  const toolbar = document.createElement('div')
+  toolbar.className = 'dsh-ua-toolbar'
+  const range = document.createElement('select')
+  ;([['7', '7 天'], ['30', '30 天'], ['90', '90 天'], ['365', '1 年']] as Array<[string, string]>)
+    .forEach(([v, l]) => range.appendChild(new Option(l, v)))
+  const bucket = document.createElement('select')
+  bucket.append(new Option('按天', 'day'), new Option('按小时', 'hour'))
+  const heatMetric = document.createElement('select')
+  heatMetric.append(new Option('调用次数', 'calls'), new Option('Token', 'totalTokens'), new Option('成本', 'cost'), new Option('错误', 'errors'))
+  const status = document.createElement('span')
+  status.className = 'dsh-ua-muted'
+  toolbar.append('范围 ', range, ' 趋势 ', bucket, ' 热力图 ', heatMetric, status)
+  host.appendChild(toolbar)
+
+  const kpis = document.createElement('div')
+  kpis.className = 'dsh-ua-kpis'
+  host.appendChild(kpis)
+  const summaries = document.createElement('div')
+  summaries.className = 'dsh-ua-kpis'
+  host.appendChild(summaries)
+  const trend = uaPanel('趋势图')
+  host.appendChild(trend.section)
+  const heat = uaPanel('GitHub 风格活动热力图')
+  host.appendChild(heat.section)
+  const tree = uaPanel('层级总览：日期 → 工作区/项目 → 供应商 → 模型')
+  host.appendChild(tree.section)
+  const table = uaPanel('供应商 / 模型汇总')
+  host.appendChild(table.section)
+
+  async function refreshUa(): Promise<void> {
+    status.textContent = '加载中…'
+    const end = new Date()
+    const start = new Date(Date.now() - Number(range.value) * 86400000)
+    const q = `?from=${start.toISOString().slice(0, 10)}&to=${end.toISOString().slice(0, 10)}`
+    try {
+      const [o, h, t, hm] = await Promise.all([
+        uaApi('/overview' + q + '&groupBy=vendor,model'),
+        uaApi('/hierarchy' + q),
+        uaApi('/timeseries' + q + '&bucket=' + bucket.value),
+        uaApi('/heatmap' + q + '&metric=' + heatMetric.value),
+      ])
+      renderUaKpis(kpis, o.totals)
+      renderUaSummaries(summaries, o.workspaceTotals, o.vendorTotals, o.workspaceModelTotals)
+      renderUaTrend(trend.body, t.rows)
+      renderUaHeat(heat.body, hm.days)
+      renderUaTree(tree.body, h.tree)
+      renderUaTable(table.body, o.rows)
+      status.textContent = ''
+    } catch (e: any) {
+      status.textContent = e?.message || String(e)
+    }
+  }
+  range.onchange = refreshUa
+  bucket.onchange = refreshUa
+  heatMetric.onchange = refreshUa
+  void refreshUa()
+}
+
+async function renderUaPricing(host: HTMLElement): Promise<void> {
+  host.textContent = ''
+  const box = uaPanel('模型 / 供应商分项定价（每百万 Token）')
+  host.appendChild(box.section)
+  const form = document.createElement('div')
+  form.className = 'dsh-ua-form'
+  const fields: Array<[string, string]> = [
+    ['vendor', '供应商'], ['model', '模型（* 为供应商默认）'],
+    ['inputPer1M', '输入价格'], ['outputPer1M', '输出价格'],
+    ['cacheReadPer1M', '缓存读取价格'], ['cacheWritePer1M', '缓存写入价格'],
+    ['reasoningPer1M', '推理价格'],
+  ]
+  const values: Record<string, string> = {}
+  fields.forEach(([key, label]) => {
+    const input = document.createElement('input')
+    input.placeholder = label
+    input.oninput = () => { values[key] = input.value }
+    form.appendChild(uaField(label, input))
+  })
+  const save = uaBtn('保存定价')
+  save.onclick = async () => {
+    try {
+      await uaApi('/pricing', { method: 'POST', body: JSON.stringify(values) })
+      showToast('价格已保存', '💰')
+      void renderUaPricing(host)
+    } catch (e: any) {
+      showToast(e?.message || String(e), '⚠️')
+    }
+  }
+  const actions = document.createElement('div')
+  actions.className = 'dsh-ua-actions'
+  actions.appendChild(save)
+  box.body.append(form, actions)
+
+  const listBox = uaPanel('现有定价表')
+  host.appendChild(listBox.section)
+  try {
+    const list = await uaApi('/pricing')
+    const table = document.createElement('table')
+    table.className = 'dsh-ua-table'
+    const head = document.createElement('tr')
+    ;['供应商', '模型', '输入', '输出', '缓存读', '缓存写', '推理', '操作'].forEach((x) => {
+      const th = document.createElement('th')
+      th.textContent = x
+      head.appendChild(th)
+    })
+    table.appendChild(document.createElement('thead')).appendChild(head)
+    const tb = document.createElement('tbody')
+    ;(list || []).forEach((pr: any) => {
+      const tr = document.createElement('tr')
+      ;[pr.vendor, pr.model, pr.inputPer1M, pr.outputPer1M, pr.cacheReadPer1M, pr.cacheWritePer1M, pr.reasoningPer1M].forEach((v) => {
+        const td = document.createElement('td')
+        td.textContent = String(v ?? '')
+        tr.appendChild(td)
+      })
+      const td = document.createElement('td')
+      const del = uaBtn('删')
+      del.onclick = async () => {
+        try {
+          await uaApi('/pricing', { method: 'DELETE', body: JSON.stringify({ id: pr.id }) })
+          void renderUaPricing(host)
+        } catch (e: any) { showToast(e?.message || String(e), '⚠️') }
+      }
+      td.appendChild(del)
+      tr.appendChild(td)
+      tb.appendChild(tr)
+    })
+    table.appendChild(tb)
+    listBox.body.appendChild(table)
+  } catch (e: any) {
+    listBox.body.textContent = '读取定价失败：' + (e?.message || String(e))
+  }
+}
+
+async function renderUaProjects(host: HTMLElement): Promise<void> {
+  host.textContent = ''
+  const box = uaPanel('计量司自己的工作区 / 项目映射（与卷宗项目相互独立）')
+  host.appendChild(box.section)
+  const listBox = uaPanel('工作区 / 项目目录')
+  host.appendChild(listBox.section)
+  try {
+    const [uaProjects, uaWorkspaces] = await Promise.all([uaApi('/projects'), uaApi('/workspaces')])
+    const form = document.createElement('div')
+    form.className = 'dsh-ua-form'
+    const ws = document.createElement('select')
+    ws.appendChild(new Option('选择工作区', ''))
+    ;(uaWorkspaces || []).forEach((w: any) => ws.appendChild(new Option(`${w.title} · ${w.path}`, w.path)))
+    const rootIn = document.createElement('input')
+    rootIn.placeholder = '项目根路径'
+    const nameIn = document.createElement('input')
+    nameIn.placeholder = '项目名称'
+    ws.onchange = () => { if (!rootIn.value) rootIn.value = ws.value }
+    form.append(uaField('工作区', ws, true), uaField('项目根路径', rootIn, true), uaField('项目名称', nameIn, true))
+    const save = uaBtn('保存映射')
+    save.onclick = async () => {
+      try {
+        await uaApi('/projects', { method: 'POST', body: JSON.stringify({ workspacePath: ws.value, rootPath: rootIn.value, name: nameIn.value }) })
+        showToast('项目映射已保存', '🗂️')
+        void renderUaProjects(host)
+      } catch (e: any) { showToast(e?.message || String(e), '⚠️') }
+    }
+    const actions = document.createElement('div')
+    actions.className = 'dsh-ua-actions'
+    actions.appendChild(save)
+    box.body.append(form, actions)
+
+    const table = document.createElement('table')
+    table.className = 'dsh-ua-table'
+    const head = document.createElement('tr')
+    ;['名称', '工作区', '根路径', '来源', '操作'].forEach((x) => {
+      const th = document.createElement('th')
+      th.textContent = x
+      head.appendChild(th)
+    })
+    table.appendChild(document.createElement('thead')).appendChild(head)
+    const tb = document.createElement('tbody')
+    ;(uaProjects || []).forEach((pr: any) => {
+      const tr = document.createElement('tr')
+      ;[pr.name, pr.workspacePath, pr.rootPath, pr.source].forEach((v) => {
+        const td = document.createElement('td')
+        td.textContent = String(v ?? '')
+        tr.appendChild(td)
+      })
+      const td = document.createElement('td')
+      if (pr.source === 'user') {
+        const del = uaBtn('删')
+        del.onclick = async () => {
+          try {
+            await uaApi('/projects', { method: 'DELETE', body: JSON.stringify({ id: pr.id }) })
+            void renderUaProjects(host)
+          } catch (e: any) { showToast(e?.message || String(e), '⚠️') }
+        }
+        td.appendChild(del)
+      }
+      tr.appendChild(td)
+      tb.appendChild(tr)
+    })
+    table.appendChild(tb)
+    listBox.body.appendChild(table)
+  } catch (e: any) {
+    box.body.textContent = '读取计量司数据失败：' + (e?.message || String(e))
+  }
+}
+
+function buildOverlay(close: () => void): HTMLElement {
+  const root = document.createElement('div')
+  root.className = 'dsh-ph-overlay'
+
+  let state: { projects: Project[]; unassigned: Unassigned[]; meta: { lastArchiveAt: string | null } } = {
+    projects: [], unassigned: [], meta: { lastArchiveAt: null }
+  }
+  let workspaces: Workspace[] = []
+  let activeTab = 'all'
+  let searchKeyword = ''
+  let detailId: string | null = null
+
+  // ─── 导航栏 ───
+  const nav = document.createElement('div')
+  nav.className = 'dsh-ph-nav'
+  nav.innerHTML = `
+    <div class="dsh-ph-brand">
+      <div class="dsh-ph-crest">⚜️</div>
+      <div class="dsh-ph-title-box">
+        <div class="dsh-ph-title">皇家项目档案馆</div>
+        <div class="dsh-ph-subtitle">ROYAL ARCHIVES · 多工作区进度归整与典藏画廊</div>
+      </div>
+    </div>
+    <div style="display:flex; align-items:center; gap:12px;">
+      <button class="dsh-ph-btn dsh-ph-btn-primary" id="btn-new"><span>＋</span> 签署立项</button>
+      <button class="dsh-ph-btn" id="btn-archive"><span>↻</span> 同步最新进展</button>
+      <button class="dsh-ph-btn dsh-ph-btn-icon dsh-ph-btn-close" id="btn-close" title="按 ESC 退出">✕</button>
+    </div>
+  `
+  root.appendChild(nav)
+
+  const layout = document.createElement('div')
+  layout.className = 'dsh-ph-layout'
+  root.appendChild(layout)
+
+  // ─── 左侧档案馆分类栏 ───
+  const aside = document.createElement('div')
+  aside.className = 'dsh-ph-aside'
+  layout.appendChild(aside)
+
+  // ─── 右侧卷轴展示主体 ───
+  const content = document.createElement('div')
+  content.className = 'dsh-ph-content'
+  layout.appendChild(content)
+
+  // 绑定顶部动作
+  nav.querySelector('#btn-close')?.addEventListener('click', close)
+
+  const btnArchive = nav.querySelector('#btn-archive') as HTMLButtonElement
+  btnArchive?.addEventListener('click', async () => {
+    btnArchive.disabled = true
+    btnArchive.innerHTML = `<span>⏳</span> 归档同步中…`
+    try {
+      const res = await api('/archive', {})
+      showToast(`典藏同步完成：新增 ${res.archived} 条，未分配 ${res.unassigned} 条`, '🎉')
+      await refresh()
+    } catch (e: any) {
+      showToast('同步失败: ' + e.message, '⚠️')
+    } finally {
+      btnArchive.disabled = false
+      btnArchive.innerHTML = `<span>↻</span> 同步最新进展`
+    }
+  })
+
+  nav.querySelector('#btn-new')?.addEventListener('click', () => openCreateModal())
+
+  // ─── 新建立项 Modal ───
+  function openCreateModal(): void {
+    const mask = document.createElement('div')
+    mask.className = 'dsh-ph-modal-mask'
+    mask.innerHTML = `
+      <div class="dsh-ph-modal-card">
+        <div class="dsh-ph-modal-title">⚜️ 签署全新项目卷轴</div>
+        <div style="margin-bottom: 16px;">
+          <label class="dsh-ph-field-lbl">项目典藏名称 *</label>
+          <input type="text" id="new-name" class="dsh-ph-control" placeholder="例如：金鱼娘工作流重构 / 知识库索引优化..." autofocus />
+        </div>
+        <div style="margin-bottom: 16px;">
+          <label class="dsh-ph-field-lbl">初始印章状态</label>
+          <select id="new-status" class="dsh-ph-control">
+            <option value="idea">✨ 星芒·初生灵感 (构想)</option>
+            <option value="active" selected>⚜️ 皇家·全力督办 (推进中)</option>
+            <option value="paused">⏳ 沙漏·暂时封存 (搁置)</option>
+            <option value="done">👑 桂冠·圆满陈列 (已完成)</option>
+          </select>
+        </div>
+        <div style="margin-bottom: 16px;">
+          <label class="dsh-ph-field-lbl">卷宗背景与规划目标</label>
+          <textarea id="new-desc" class="dsh-ph-control dsh-ph-textarea" placeholder="记录这份卷宗的核心背景、里程碑与预期成效..."></textarea>
+        </div>
+        <div class="dsh-ph-modal-foot">
+          <button class="dsh-ph-btn" id="modal-cancel">搁置</button>
+          <button class="dsh-ph-btn dsh-ph-btn-primary" id="modal-submit">烫印立项</button>
+        </div>
+      </div>
+    `
+    document.body.appendChild(mask)
+
+    const nameIn = mask.querySelector('#new-name') as HTMLInputElement
+    const statusIn = mask.querySelector('#new-status') as HTMLSelectElement
+    const descIn = mask.querySelector('#new-desc') as HTMLTextAreaElement
+
+    const closeMask = () => mask.remove()
+    mask.querySelector('#modal-cancel')?.addEventListener('click', closeMask)
+    mask.addEventListener('click', (e) => { if (e.target === mask) closeMask() })
+
+    mask.querySelector('#modal-submit')?.addEventListener('click', async () => {
+      const name = nameIn.value.trim()
+      if (!name) { nameIn.focus(); return }
+      try {
+        const res = await api('/project', {
+          name, status: statusIn.value, description: descIn.value.trim()
+        })
+        closeMask()
+        showToast(`项目「${res.project.name}」已烫印入库`, '⚜️')
+        detailId = res.project.id
+        await refresh()
+      } catch (e: any) {
+        showToast(e.message, '⚠️')
+      }
+    })
+  }
+
+  // ─── 确认删除 Modal ───
+  function confirmModal(title: string, msg: string, onConfirm: () => void): void {
+    const mask = document.createElement('div')
+    mask.className = 'dsh-ph-modal-mask'
+    mask.innerHTML = `
+      <div class="dsh-ph-modal-card" style="max-width: 400px;">
+        <div class="dsh-ph-modal-title" style="color: #f87171;">⚠️ ${title}</div>
+        <div style="font-size: 13px; color: #9ab0da; line-height: 1.6;">${msg}</div>
+        <div class="dsh-ph-modal-foot">
+          <button class="dsh-ph-btn" id="conf-cancel">取消</button>
+          <button class="dsh-ph-btn" id="conf-ok" style="background: #991b1b; border-color: #f87171; color: #fff;">确认销毁</button>
+        </div>
+      </div>
+    `
+    document.body.appendChild(mask)
+    mask.querySelector('#conf-cancel')?.addEventListener('click', () => mask.remove())
+    mask.querySelector('#conf-ok')?.addEventListener('click', () => {
+      mask.remove()
+      onConfirm()
+    })
+  }
+
+  // ─── 渲染左侧导航 ───
+  function renderAside(): void {
+    aside.innerHTML = ''
+
+    const counts = { total: state.projects.length, active: 0, idea: 0, done: 0, paused: 0 }
+    for (const p of state.projects) {
+      if (counts[p.status] !== undefined) counts[p.status]++
+    }
+
+    aside.innerHTML = `
+      <div class="dsh-ph-aside-title">
+        <span>档案卷宗目录</span>
+        <span>${counts.total} 卷</span>
+      </div>
+      <div class="dsh-ph-menu">
+        <button class="dsh-ph-menu-item ${activeTab === 'all' && !detailId ? 'active' : ''}" data-tab="all">
+          <span>📜 全部馆藏卷宗</span>
+          <span class="dsh-ph-badge">${counts.total}</span>
+        </button>
+        <button class="dsh-ph-menu-item ${activeTab === 'active' && !detailId ? 'active' : ''}" data-tab="active">
+          <span>⚜️ 皇家全力督办</span>
+          <span class="dsh-ph-badge">${counts.active}</span>
+        </button>
+        <button class="dsh-ph-menu-item ${activeTab === 'idea' && !detailId ? 'active' : ''}" data-tab="idea">
+          <span>✨ 初生灵感星芒</span>
+          <span class="dsh-ph-badge">${counts.idea}</span>
+        </button>
+        <button class="dsh-ph-menu-item ${activeTab === 'paused' && !detailId ? 'active' : ''}" data-tab="paused">
+          <span>⏳ 暂时封存沙漏</span>
+          <span class="dsh-ph-badge">${counts.paused}</span>
+        </button>
+        <button class="dsh-ph-menu-item ${activeTab === 'done' && !detailId ? 'active' : ''}" data-tab="done">
+          <span>👑 桂冠圆满陈列</span>
+          <span class="dsh-ph-badge">${counts.done}</span>
+        </button>
+        <button class="dsh-ph-menu-item ${activeTab === 'inbox' && !detailId ? 'active' : ''}" data-tab="inbox" style="margin-top: 10px; border-top: 1px solid rgba(225,207,170,0.12); padding-top: 12px;">
+          <span>📥 未归档散轶篇章</span>
+          <span class="dsh-ph-badge" style="background:#c5a468;color:#07102b;font-weight:700;">${state.unassigned.length}</span>
+        </button>
+      </div>
+
+      <div class="dsh-ph-aside-divider"></div>
+      <div class="dsh-ph-aside-title">
+        <span>典藏计量司</span>
+        <span>用量</span>
+      </div>
+      <div class="dsh-ph-menu">
+        <button class="dsh-ph-menu-item ${activeTab === 'ua-overview' && !detailId ? 'active' : ''}" data-tab="ua-overview">
+          <span>📊 总览与下钻</span>
+        </button>
+        <button class="dsh-ph-menu-item ${activeTab === 'ua-pricing' && !detailId ? 'active' : ''}" data-tab="ua-pricing">
+          <span>💰 模型定价</span>
+        </button>
+        <button class="dsh-ph-menu-item ${activeTab === 'ua-projects' && !detailId ? 'active' : ''}" data-tab="ua-projects">
+          <span>🗂️ 工作区 / 项目</span>
+        </button>
+      </div>
+      <div class="dsh-ph-aside-actions">
+        <button id="ua-rebuild" title="清空并重扫历史会话，重建计量司统计">↻ 重建</button>
+        <button id="ua-csv" title="导出计量司明细 CSV">⭳ CSV</button>
+      </div>
+
+      <div class="dsh-ph-aside-stats">
+        <div style="font-size:11px; font-weight:700; color:#eed299; margin-bottom:10px; letter-spacing:0.06em; font-family:Georgia,serif;">
+          馆藏总督概况
+        </div>
+        <div class="dsh-ph-aside-stat-row">
+          <span>活跃督办率</span>
+          <span class="dsh-ph-aside-stat-val">${counts.total ? Math.round((counts.active / counts.total) * 100) : 0}%</span>
+        </div>
+        <div class="dsh-ph-aside-stat-row">
+          <span>圆满达成数</span>
+          <span class="dsh-ph-aside-stat-val">${counts.done} 卷</span>
+        </div>
+        <div class="dsh-ph-aside-stat-row">
+          <span>关联工作区</span>
+          <span class="dsh-ph-aside-stat-val">${workspaces.length} 个</span>
+        </div>
+      </div>
+    `
+
+    aside.querySelectorAll('.dsh-ph-menu-item').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        activeTab = btn.getAttribute('data-tab') || 'all'
+        detailId = null
+        render()
+      })
+    })
+
+    const btnRebuild = aside.querySelector('#ua-rebuild') as HTMLButtonElement | null
+    btnRebuild?.addEventListener('click', async () => {
+      const label = btnRebuild.textContent
+      btnRebuild.disabled = true
+      btnRebuild.textContent = '⏳ 重建中'
+      try {
+        await uaApi('/rebuild', { method: 'POST' })
+        showToast('计量司已开始重扫历史会话', '📊')
+      } catch (e: any) {
+        showToast('重建失败: ' + (e?.message || e), '⚠️')
+      } finally {
+        btnRebuild.disabled = false
+        btnRebuild.textContent = label
+      }
+    })
+
+    aside.querySelector('#ua-csv')?.addEventListener('click', () => {
+      const a = document.createElement('a')
+      a.href = UA_API + '/export.csv'
+      a.download = 'dsh-usage-analytics.csv'
+      a.click()
+    })
+  }
+
+  // ─── 渲染右侧项目网格 ───
+  function renderGrid(): void {
+    content.innerHTML = ''
+
+    let list = state.projects.filter((p) => activeTab === 'all' || p.status === activeTab)
+    if (searchKeyword) {
+      list = list.filter((p) => p.name.toLowerCase().includes(searchKeyword) || p.description.toLowerCase().includes(searchKeyword))
+    }
+
+    const head = document.createElement('div')
+    head.className = 'dsh-ph-content-header'
+    const tabNameMap: Record<string, string> = {
+      all: '全部馆藏卷宗', active: '皇家全力督办中', idea: '初生灵感星芒', paused: '暂时封存沙漏', done: '桂冠圆满陈列'
+    }
+    head.innerHTML = `
+      <div class="dsh-ph-view-title">${tabNameMap[activeTab] || '卷宗列表'} (${list.length})</div>
+      <div class="dsh-ph-search-bar">
+        <span class="dsh-ph-search-icon">🔍</span>
+        <input type="text" class="dsh-ph-search-input" placeholder="检索馆藏卷宗、描述..." value="${searchKeyword}" />
+      </div>
+    `
+    const searchIn = head.querySelector('input') as HTMLInputElement
+    searchIn.oninput = () => {
+      searchKeyword = searchIn.value.trim().toLowerCase()
+      renderGridBody()
+    }
+    content.appendChild(head)
+
+    const bodyWrap = document.createElement('div')
+    bodyWrap.id = 'grid-body'
+    content.appendChild(bodyWrap)
+
+    renderGridBody()
+  }
+
+  function renderGridBody(): void {
+    const wrap = content.querySelector('#grid-body')
+    if (!wrap) return
+    wrap.innerHTML = ''
+
+    let list = state.projects.filter((p) => activeTab === 'all' || p.status === activeTab)
+    if (searchKeyword) {
+      list = list.filter((p) => p.name.toLowerCase().includes(searchKeyword) || p.description.toLowerCase().includes(searchKeyword))
+    }
+
+    if (list.length === 0) {
+      wrap.innerHTML = `
+        <div class="dsh-ph-empty">
+          <div class="dsh-ph-empty-icon">📜</div>
+          <div class="dsh-ph-empty-text">${searchKeyword ? '未觅得匹配的卷宗印记' : '此处尚无卷宗入库'}</div>
+          <div style="margin-top: 16px;">
+            <button class="dsh-ph-btn dsh-ph-btn-primary" id="btn-empty-new">＋ 签署第一份卷轴</button>
+          </div>
+        </div>
+      `
+      wrap.querySelector('#btn-empty-new')?.addEventListener('click', openCreateModal)
+      return
+    }
+
+    const grid = document.createElement('div')
+    grid.className = 'dsh-ph-grid'
+
+    for (const p of list) {
+      const cfg = STATUS_CONFIG[p.status] || STATUS_CONFIG.idea
+      const boundWs = workspaces.filter((w) => p.workspaces.includes(w.id))
+      const card = document.createElement('div')
+      card.className = 'dsh-ph-card'
+      card.onclick = () => {
+        detailId = p.id
+        render()
+      }
+
+      card.innerHTML = `
+        <div>
+          <div class="dsh-ph-card-top">
+            <span class="dsh-ph-card-id">${p.id}</span>
+            <span class="dsh-ph-seal-tag" style="background:${cfg.bg}; color:${cfg.color}; border:1px solid ${cfg.border};">
+              ${cfg.seal} ${cfg.label}
+            </span>
+          </div>
+          <div class="dsh-ph-card-title">${p.name}</div>
+          <div class="dsh-ph-card-desc">${p.description || '<span style="opacity:0.4;font-style:italic;">暂无详细背景记录</span>'}</div>
+        </div>
+
+        <div class="dsh-ph-progress-box">
+          <div class="dsh-ph-progress-info">
+            <span>督办达成度</span>
+            <span style="font-weight:700; color:#eed299;">${p.progress}%</span>
+          </div>
+          <div class="dsh-ph-track">
+            <div class="dsh-ph-fill" style="width: ${p.progress}%;"></div>
+          </div>
+          <div class="dsh-ph-card-foot">
+            <div class="dsh-ph-ws-chips">
+              ${boundWs.length ? boundWs.map((w) => `<span class="dsh-ph-ws-chip-sm" title="${w.path}">📁 ${w.title}</span>`).join('') : '<span style="color:#6f7c99;">未关联工坊工作区</span>'}
+            </div>
+            <span>${timeAgo(p.updatedAt)}</span>
+          </div>
+        </div>
+      `
+      grid.appendChild(card)
+    }
+
+    wrap.appendChild(grid)
+  }
+
+  // ─── 渲染未归档箱 ───
+  function renderInbox(): void {
+    content.innerHTML = `
+      <div class="dsh-ph-content-header">
+        <div class="dsh-ph-view-title">散轶篇章整编箱 (${state.unassigned.length})</div>
+      </div>
+    `
+    if (state.unassigned.length === 0) {
+      const emp = document.createElement('div')
+      emp.className = 'dsh-ph-empty'
+      emp.innerHTML = `
+        <div class="dsh-ph-empty-icon">👑</div>
+        <div class="dsh-ph-empty-text">所有工坊产出皆已整编归档！</div>
+        <div style="font-size:12px;color:#8a9fc4;margin-top:6px;">近期工作区会话均已对齐专属项目卷宗。</div>
+      `
+      content.appendChild(emp)
+      return
+    }
+
+    const list = document.createElement('div')
+    list.style.cssText = 'display:flex; flex-direction:column; gap:14px;'
+
+    for (const u of [...state.unassigned].reverse()) {
+      const item = document.createElement('div')
+      item.style.cssText = `
+        background: rgba(14, 28, 70, 0.65); border: 1px solid rgba(225, 207, 170, 0.25);
+        border-radius: 10px; padding: 20px 24px; display: flex; align-items: center;
+        justify-content: space-between; gap: 16px; backdrop-filter: blur(10px);
+      `
+      item.innerHTML = `
+        <div>
+          <div style="font-size:15px; font-weight:700; color:#fffdf8; font-family:Georgia,serif;">💬 ${u.title}</div>
+          <div style="font-size:12px; color:#8a9fc4; margin-top:6px; display:flex; gap:14px;">
+            <span>📂 来源工作区：${u.workspace || '未知'}</span>
+            <span>⏱️ ${timeAgo(u.at)}</span>
+            <span style="color:#6f7c99;">${u.sessionId}</span>
+          </div>
+        </div>
+        <div>
+          <select class="dsh-ph-control" style="min-width: 200px;">
+            <option value="">＋ 归入专属项目卷宗…</option>
+            ${state.projects.map((p) => `<option value="${p.id}">${p.id} · ${p.name}</option>`).join('')}
+          </select>
+        </div>
+      `
+      const sel = item.querySelector('select') as HTMLSelectElement
+      sel.onchange = async () => {
+        if (!sel.value) return
+        try {
+          await api('/project/log', { id: sel.value, text: `[归档会话] ${u.title}` })
+          showToast(`已归入卷宗`, '📥')
+          await refresh()
+        } catch (e: any) {
+          showToast(e.message, '⚠️')
+        }
+      }
+      list.appendChild(item)
+    }
+
+    content.appendChild(list)
+  }
+
+  // ─── 渲染详情页 ───
+  function renderDetail(): void {
+    const p = state.projects.find((x) => x.id === detailId)
+    if (!p) {
+      detailId = null
+      render()
+      return
+    }
+
+    content.innerHTML = ''
+    const wrap = document.createElement('div')
+    wrap.className = 'dsh-ph-dossier'
+
+    wrap.innerHTML = `
+      <div style="margin-bottom: 18px;">
+        <button class="dsh-ph-btn" id="btn-back"><span>←</span> 返回卷宗陈列</button>
+      </div>
+
+      <div class="dsh-ph-dossier-panel">
+        <div class="dsh-ph-dossier-head">
+          <div style="flex: 1;">
+            <div style="display:flex; align-items:center; gap:8px; margin-bottom:4px;">
+              <span class="dsh-ph-card-id">${p.id}</span>
+              <span style="font-size:12px; color:#8a9fc4;">· 始建于 ${p.createdAt.slice(0, 10)}</span>
+            </div>
+            <input type="text" id="detail-name" class="dsh-ph-dossier-title-edit" value="${p.name}" />
+          </div>
+          <div>
+            <button class="dsh-ph-btn" id="btn-del" style="color: #fca5a5; border-color: rgba(239, 68, 68, 0.45); background: rgba(180, 50, 50, 0.25);">
+              <span>🗑️</span> 销毁卷宗
+            </button>
+          </div>
+        </div>
+
+        <div class="dsh-ph-form-grid">
+          <div>
+            <label class="dsh-ph-field-lbl">卷宗状态印记</label>
+            <select id="detail-status" class="dsh-ph-control">
+              ${Object.entries(STATUS_CONFIG).map(([k, v]) => `
+                <option value="${k}" ${k === p.status ? 'selected' : ''}>${v.seal} ${v.title}</option>
+              `).join('')}
+            </select>
+          </div>
+
+          <div>
+            <label class="dsh-ph-field-lbl">督办达成度</label>
+            <div class="dsh-ph-range-row">
+              <input type="range" id="detail-progress" class="dsh-ph-range" min="0" max="100" value="${p.progress}" />
+              <span class="dsh-ph-range-val" id="progress-val">${p.progress}%</span>
+            </div>
+            <div class="dsh-ph-shortcuts">
+              <button class="dsh-ph-sc-btn" data-pct="0">0%</button>
+              <button class="dsh-ph-sc-btn" data-pct="25">25%</button>
+              <button class="dsh-ph-sc-btn" data-pct="50">50%</button>
+              <button class="dsh-ph-sc-btn" data-pct="75">75%</button>
+              <button class="dsh-ph-sc-btn" data-pct="100">100%</button>
+            </div>
+          </div>
+        </div>
+
+        <div style="margin-bottom: 24px;">
+          <label class="dsh-ph-field-lbl">卷宗背景与纲领目标</label>
+          <textarea id="detail-desc" class="dsh-ph-control dsh-ph-textarea" placeholder="填写项目目标、关键里程碑、待办备忘...">${p.description || ''}</textarea>
+        </div>
+
+        <div style="margin-bottom: 30px;">
+          <label class="dsh-ph-field-lbl">
+            关联工坊工作区 <span style="font-weight:normal;color:#8a9fc4;">(每日同步引擎将抓取这些工作区的最新进展)</span>
+          </label>
+          <div class="dsh-ph-ws-wrap" id="ws-picker"></div>
+        </div>
+
+        <!-- 进展印记时间线 -->
+        <div class="dsh-ph-timeline-box">
+          <div class="dsh-ph-timeline-title">
+            <span>🕒 编年史·进展印记 (${p.log.length})</span>
+          </div>
+
+          <div class="dsh-ph-composer">
+            <input type="text" id="new-log-text" class="dsh-ph-control" placeholder="书写一条新的进展印记，按 Enter 烫印保存..." />
+            <button class="dsh-ph-btn dsh-ph-btn-primary" id="btn-add-log">烫印印记</button>
+          </div>
+
+          <div class="dsh-ph-stream" id="timeline-stream"></div>
+        </div>
+      </div>
+    `
+
+    // 返回按钮
+    wrap.querySelector('#btn-back')?.addEventListener('click', () => {
+      detailId = null
+      render()
+    })
+
+    // 删除按钮
+    wrap.querySelector('#btn-del')?.addEventListener('click', () => {
+      confirmModal('销毁项目卷宗', `确定彻底移除项目「${p.name}」吗？所有历史印记也将一并封存销毁。`, async () => {
+        try {
+          await api('/project/delete', { id: p.id })
+          showToast('卷宗已销毁', '🗑️')
+          detailId = null
+          await refresh()
+        } catch (e: any) {
+          showToast(e.message, '⚠️')
+        }
+      })
+    })
+
+    // 名称修改
+    const titleInput = wrap.querySelector('#detail-name') as HTMLInputElement
+    titleInput?.addEventListener('change', async () => {
+      const val = titleInput.value.trim()
+      if (!val) return
+      await api('/project/update', { id: p.id, name: val })
+      showToast('卷宗名称已更新')
+      await refresh()
+    })
+
+    // 状态修改
+    const statusSel = wrap.querySelector('#detail-status') as HTMLSelectElement
+    statusSel?.addEventListener('change', async () => {
+      await api('/project/update', { id: p.id, status: statusSel.value })
+      showToast(`状态已切换为 ${STATUS_CONFIG[statusSel.value]?.label || statusSel.value}`)
+      await refresh()
+    })
+
+    // 进度调节
+    const progressSlider = wrap.querySelector('#detail-progress') as HTMLInputElement
+    const progressVal = wrap.querySelector('#progress-val') as HTMLElement
+    progressSlider?.addEventListener('input', () => {
+      progressVal.textContent = progressSlider.value + '%'
+    })
+    progressSlider?.addEventListener('change', async () => {
+      await api('/project/update', { id: p.id, progress: Number(progressSlider.value) })
+      await refresh()
+    })
+
+    // 进度快捷键
+    wrap.querySelectorAll('.dsh-ph-sc-btn').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const val = Number(btn.getAttribute('data-pct'))
+        progressSlider.value = String(val)
+        progressVal.textContent = val + '%'
+        await api('/project/update', { id: p.id, progress: val })
+        showToast(`进度设为 ${val}%`)
+        await refresh()
+      })
+    })
+
+    // 描述修改
+    const descArea = wrap.querySelector('#detail-desc') as HTMLTextAreaElement
+    descArea?.addEventListener('change', async () => {
+      await api('/project/update', { id: p.id, description: descArea.value })
+      showToast('卷宗描述已保存')
+      await refresh()
+    })
+
+    // 工作区选择器
+    const wsPicker = wrap.querySelector('#ws-picker') as HTMLElement
+    if (workspaces.length === 0) {
+      wsPicker.innerHTML = `<span style="font-size:12px;color:#8a9fc4;">暂无可绑定的活跃工作区</span>`
+    } else {
+      for (const w of workspaces) {
+        const isSelected = p.workspaces.includes(w.id)
+        const chip = document.createElement('div')
+        chip.className = `dsh-ph-ws-pill ${isSelected ? 'checked' : ''}`
+        chip.innerHTML = `<span>${isSelected ? '✓' : '＋'}</span> <span>${w.title}</span>`
+        chip.title = w.path
+        chip.onclick = async () => {
+          const next = isSelected ? p.workspaces.filter((id) => id !== w.id) : [...p.workspaces, w.id]
+          await api('/project/update', { id: p.id, workspaces: next })
+          showToast(isSelected ? `已解绑 ${w.title}` : `已关联 ${w.title}`)
+          await refresh()
+        }
+        wsPicker.appendChild(chip)
+      }
+    }
+
+    // 增加进展印记
+    const logInput = wrap.querySelector('#new-log-text') as HTMLInputElement
+    const btnAddLog = wrap.querySelector('#btn-add-log') as HTMLButtonElement
+    const handleAddLog = async () => {
+      const text = logInput.value.trim()
+      if (!text) return
+      try {
+        await api('/project/log', { id: p.id, text })
+        logInput.value = ''
+        showToast('进展印记已烫印入库', '⚜️')
+        await refresh()
+      } catch (e: any) {
+        showToast(e.message, '⚠️')
+      }
+    }
+    btnAddLog?.addEventListener('click', handleAddLog)
+    logInput?.addEventListener('keydown', (e) => { if (e.key === 'Enter') handleAddLog() })
+
+    // 渲染时间线
+    const stream = wrap.querySelector('#timeline-stream') as HTMLElement
+    if (p.log.length === 0) {
+      stream.innerHTML = `
+        <div style="padding: 28px 0; font-size:13px; color:#8a9fc4; text-align:center; font-family:Georgia,serif;">
+          尚无编年印记。可手工记上一笔，或等待每日工坊自动同步。
+        </div>
+      `
+    } else {
+      for (const entry of [...p.log].reverse()) {
+        const isAuto = entry.kind === 'auto-archive'
+        const item = document.createElement('div')
+        item.className = 'dsh-ph-entry'
+        item.innerHTML = `
+          <div class="dsh-ph-node-dot ${isAuto ? 'auto' : ''}"></div>
+          <div class="dsh-ph-entry-head">
+            <span class="dsh-ph-entry-source">
+              ${isAuto ? '🤖 工坊同步' : '✍️ 手工记录'}
+              ${entry.source ? `<span style="color:#8a9fc4;">· 📂 ${entry.source}</span>` : ''}
+            </span>
+            <span>${timeAgo(entry.at)} · ${entry.at.slice(0, 16).replace('T', ' ')}</span>
+          </div>
+          <div class="dsh-ph-entry-text">${entry.text}</div>
+        `
+        stream.appendChild(item)
+      }
+    }
+
+    content.appendChild(wrap)
+  }
+
+  // ─── 典藏计量司视图（用量分析三页）───
+  function renderUsage(): void {
+    content.innerHTML = ''
+    const titleMap: Record<string, string> = {
+      'ua-overview': '典藏计量司 · 总览与下钻',
+      'ua-pricing': '典藏计量司 · 模型定价',
+      'ua-projects': '典藏计量司 · 工作区 / 项目',
+    }
+    const head = document.createElement('div')
+    head.className = 'dsh-ph-content-header'
+    head.innerHTML = `<div class="dsh-ph-view-title">${titleMap[activeTab] || '典藏计量司'}</div>`
+    content.appendChild(head)
+
+    const host = document.createElement('div')
+    host.className = 'dsh-ph-ua'
+    content.appendChild(host)
+
+    if (activeTab === 'ua-pricing') void renderUaPricing(host)
+    else if (activeTab === 'ua-projects') void renderUaProjects(host)
+    else renderUaOverview(host)
+  }
+
+  // ─── 统一视图渲染 ───
+  function render(): void {
+    renderAside()
+    if (detailId) {
+      renderDetail()
+    } else if (activeTab.startsWith('ua-')) {
+      renderUsage()
+    } else if (activeTab === 'inbox') {
+      renderInbox()
+    } else {
+      renderGrid()
+    }
+  }
+
+  // ─── 数据刷新 ───
+  async function refresh(): Promise<void> {
+    try {
+      const [st, ws] = await Promise.all([api('/state'), api('/workspaces')])
+      state = {
+        projects: st.projects ?? [],
+        unassigned: st.unassigned ?? [],
+        meta: st.meta ?? { lastArchiveAt: null },
+      }
+      workspaces = ws.workspaces ?? []
+      render()
+    } catch (e: any) {
+      content.innerHTML = `
+        <div class="dsh-ph-empty">
+          <div class="dsh-ph-empty-icon">⚠️</div>
+          <div class="dsh-ph-empty-text">加载项目卷宗失败: ${e?.message || e}</div>
+        </div>
+      `
+    }
+  }
+
+  content.innerHTML = `
+    <div class="dsh-ph-empty">
+      <div class="dsh-ph-empty-icon">⚜️</div>
+      <div class="dsh-ph-empty-text">正在展开皇家档案馆卷轴...</div>
+    </div>
+  `
+  void refresh()
+
+  return root
+}
