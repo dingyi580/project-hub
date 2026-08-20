@@ -1,6 +1,7 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { basename, dirname, isAbsolute, relative, resolve } from 'node:path'
+import { createRequire } from 'node:module'
 import { homedir } from 'node:os'
 
 export const name = '@dsh-external/dsh-usage-analytics'
@@ -17,6 +18,107 @@ const DEFAULT_SETTINGS = {
 }
 
 function dshHome() { return process.env.DSH_HOME || resolve(homedir(), '.dsh') }
+
+/**
+ * 读 DSH 的 settings.yaml，取出「供应商 → baseURL / 模型清单」。
+ * 供应商名（anew / frost-fox-gpt 这种）光看名字认不出是哪家，必须把 URL 带出来。
+ * 优先用宿主进程里的 js-yaml；解析不到就退回只认缩进的窄扫描，绝不因此抛错。
+ */
+function readProviderCatalog() {
+  const file = resolve(dshHome(), 'settings.yaml')
+  let raw = ''
+  try { raw = readFileSync(file, 'utf8') } catch { return [] }
+  const doc = parseYamlLoose(raw)
+  const out = []
+  for (const section of Object.values(doc || {})) {
+    const providers = section && typeof section === 'object' ? section.providers : null
+    if (!providers || typeof providers !== 'object') continue
+    for (const [id, cfg] of Object.entries(providers)) {
+      const conf = cfg && typeof cfg === 'object' ? cfg : {}
+      const models = Array.isArray(conf.models)
+        ? conf.models.map(m => text(m?.id) || text(m?.name)).filter(Boolean)
+        : []
+      out.push({ id, displayName: text(conf.displayName) || id, baseURL: text(conf.baseURL), api: text(conf.api), apiKeyEnv: text(conf.apiKeyEnv), models })
+    }
+  }
+  return out
+}
+
+function parseYamlLoose(raw) {
+  try {
+    const req = createRequire(import.meta.url)
+    const bases = [resolve(dshHome(), 'profiles', 'web'), process.cwd(), dirname(process.execPath)]
+    const path = req.resolve('js-yaml', { paths: bases })
+    return req(path).load(raw) || {}
+  } catch { /* 宿主没暴露 js-yaml，退回窄扫描 */ }
+  return scanProvidersByIndent(raw)
+}
+
+/**
+ * 只认 `providers:` 那一段的缩进扫描：够用且不引依赖。
+ * 认三样东西——供应商名、baseURL/displayName/api、models 列表里的 id。
+ */
+function scanProvidersByIndent(raw) {
+  const providers = {}
+  const lines = String(raw).split('\n')
+  let inProviders = false
+  let baseIndent = 0
+  let current = null
+  let inModels = false
+  const indentOf = l => l.length - l.trimStart().length
+  for (const line of lines) {
+    if (!line.trim() || /^\s*#/.test(line)) continue
+    const indent = indentOf(line)
+    const body = line.trim()
+    if (/^providers:\s*$/.test(body)) { inProviders = true; baseIndent = indent; current = null; inModels = false; continue }
+    if (!inProviders) continue
+    if (indent <= baseIndent) { inProviders = false; current = null; inModels = false; continue }
+    const key = /^([A-Za-z0-9_.\-]+):\s*(.*)$/.exec(body)
+    if (key && indent === baseIndent + 2) {
+      current = key[1]
+      providers[current] = { models: [] }
+      inModels = false
+      continue
+    }
+    if (!current) continue
+    if (key && /^models$/.test(key[1]) && !key[2]) { inModels = true; continue }
+    if (key && key[2]) {
+      if (['baseURL', 'displayName', 'api'].includes(key[1])) providers[current][key[1]] = key[2].replace(/^["']|["']$/g, '')
+      if (!inModels) continue
+    }
+    const modelId = /^-\s*id:\s*(.+)$/.exec(body)
+    if (inModels && modelId) providers[current].models.push({ id: modelId[1].replace(/^["']|["']$/g, '') })
+  }
+  return { _scanned: { providers } }
+}
+
+/**
+ * 事件里出现过、但 settings.yaml 里查不到的供应商，用这张表补一个可辨认的出处。
+ * 只收官方直连、名字本身就指明了厂商的那些；补出来的一律标 inferred，
+ * 前端要显示成「推测」——猜错了比没有更坑。
+ */
+const WELL_KNOWN_HOSTS = {
+  'deepseek': 'https://api.deepseek.com',
+  'deepseek-official': 'https://api.deepseek.com',
+  'moonshot': 'https://api.moonshot.cn/v1',
+  'kimi-coding': 'https://api.moonshot.cn/v1',
+  'openai': 'https://api.openai.com/v1',
+  'anthropic': 'https://api.anthropic.com',
+  'zhipu': 'https://open.bigmodel.cn/api/paas/v4',
+  'minimax': 'https://api.minimax.chat/v1',
+  'stepfun': 'https://api.stepfun.com/v1',
+  'siliconflow': 'https://api.siliconflow.cn/v1',
+  'openrouter': 'https://openrouter.ai/api/v1',
+  'xai': 'https://api.x.ai/v1',
+  'aliyun-coding': 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+  'qwen-token-plan': 'https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1',
+}
+
+function hostOf(url) {
+  const u = text(url).trim()
+  if (!u) return ''
+  try { return new URL(u).host } catch { return u.replace(/^https?:\/\//, '').split('/')[0] }
+}
 function dataDir() { return resolve(dshHome(), 'usage-analytics') }
 function now() { return new Date().toISOString() }
 function finite(n, fallback = 0) { return typeof n === 'number' && Number.isFinite(n) ? n : fallback }
@@ -95,6 +197,107 @@ function dateParts(ts, timezone) {
     return { date: `${out.year}-${out.month}-${out.day}`, hour: Number(out.hour || 0) }
   } catch { return dateParts(ts, 'UTC') }
 }
+/** 事件时刻在给定时区下的「日期 + 当天分钟数」，峰谷时段判定就靠这个。 */
+function localStamp(ts, timezone) {
+  try {
+    const parts = new Intl.DateTimeFormat('en-CA', { timeZone: timezone || 'UTC', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).formatToParts(new Date(ts))
+    const out = Object.fromEntries(parts.filter(p => p.type !== 'literal').map(p => [p.type, p.value]))
+    return { date: `${out.year}-${out.month}-${out.day}`, minutes: Number(out.hour || 0) * 60 + Number(out.minute || 0) }
+  } catch { return localStamp(ts, 'UTC') }
+}
+
+/** 'HH:MM' → 当天分钟数；非法值返回 null。 */
+function hhmm(value) {
+  const m = /^(\d{1,2}):(\d{2})$/.exec(text(value).trim())
+  if (!m) return null
+  const h = Number(m[1])
+  const min = Number(m[2])
+  if (h > 23 || min > 59) return null
+  return h * 60 + min
+}
+
+/** 归一化一个时段；to <= from 视为跨零点（如 00:30–08:30 之外的 22:00–02:00）。 */
+function normWindow(w) {
+  const from = hhmm(w?.from)
+  const to = hhmm(w?.to)
+  if (from === null || to === null) return null
+  return { from: text(w.from).trim(), to: text(w.to).trim(), fromMin: from, toMin: to }
+}
+
+function windowCovers(win, minutes) {
+  if (win.fromMin === win.toMin) return true // 首尾相同 = 全天
+  if (win.fromMin < win.toMin) return minutes >= win.fromMin && minutes < win.toMin
+  return minutes >= win.fromMin || minutes < win.toMin // 跨零点
+}
+
+/**
+ * 这条定价在该时刻是否生效。三段判据：起始日期、截止日期（含当天）、每日时段。
+ * 全空 = 永久有效，兼容老数据。
+ */
+function priceValidAt(p, ts, timezone) {
+  const { date, minutes } = localStamp(ts, timezone)
+  const from = text(p.effectiveFrom).trim()
+  const to = text(p.effectiveTo).trim()
+  if (from && date < from) return false
+  if (to && date > to) return false
+  const windows = Array.isArray(p.windows) ? p.windows.map(normWindow).filter(Boolean) : []
+  if (windows.length === 0) return true
+  return windows.some(w => windowCovers(w, minutes))
+}
+
+/** 越「具体」的定价越优先：限时段 > 限日期 > 永久。 */
+function priceSpecificity(p) {
+  const windows = Array.isArray(p.windows) ? p.windows.filter(w => normWindow(w)) : []
+  let score = 0
+  if (windows.length > 0) score += 4
+  if (text(p.effectiveFrom).trim()) score += 2
+  if (text(p.effectiveTo).trim()) score += 1
+  return score
+}
+
+/** 同一档里挑最具体的一条；再平手就取生效日期最新、其次更新时间最新的。 */
+function bestPrice(candidates) {
+  return candidates.slice().sort((a, b) => (
+    priceSpecificity(b) - priceSpecificity(a)
+    || text(b.effectiveFrom).localeCompare(text(a.effectiveFrom))
+    || text(b.updatedAt).localeCompare(text(a.updatedAt))
+  ))[0] || null
+}
+
+/**
+ * 归一化一条定价记录。时效三件套（起止日期 + 每日时段）全空即永久有效，
+ * 老数据不带这些字段也能原样工作。
+ */
+function normalizePrice(body, existing, defaultCurrency) {
+  const base = existing || {}
+  const pick = (key, fallback) => (body[key] === undefined ? fallback : body[key])
+  const windows = Array.isArray(pick('windows', base.windows))
+    ? pick('windows', base.windows).map(normWindow).filter(Boolean).map(w => ({ from: w.from, to: w.to }))
+    : []
+  const day = value => {
+    const v = text(value).trim()
+    return /^\d{4}-\d{2}-\d{2}$/.test(v) ? v : ''
+  }
+  return {
+    id: text(base.id) || text(body.id) || 'price-' + hash(text(body.vendor) + '\0' + text(body.model) + '\0' + text(body.label) + '\0' + now()),
+    vendor: text(pick('vendor', base.vendor)).trim(),
+    model: text(pick('model', base.model)).trim() || '*',
+    matchType: pick('matchType', base.matchType) === 'prefix' ? 'prefix' : 'exact',
+    label: text(pick('label', base.label)).trim().slice(0, 40),
+    currency: text(pick('currency', base.currency), defaultCurrency),
+    inputPer1M: safeNumber(pick('inputPer1M', base.inputPer1M)),
+    outputPer1M: safeNumber(pick('outputPer1M', base.outputPer1M)),
+    cacheReadPer1M: safeNumber(pick('cacheReadPer1M', base.cacheReadPer1M)),
+    cacheWritePer1M: safeNumber(pick('cacheWritePer1M', base.cacheWritePer1M)),
+    reasoningPer1M: safeNumber(pick('reasoningPer1M', base.reasoningPer1M)),
+    effectiveFrom: day(pick('effectiveFrom', base.effectiveFrom)),
+    effectiveTo: day(pick('effectiveTo', base.effectiveTo)),
+    windows,
+    createdAt: text(base.createdAt) || now(),
+    updatedAt: now(),
+  }
+}
+
 function eventUsage(data) {
   const usage = data?.usage || {}
   const input = safeNumber(usage.inputTokens)
@@ -133,15 +336,25 @@ function statusFromReason(reason) {
   return 'error'
 }
 function statusIsError(status) { return status !== 'success' }
-function priceFor(pricing, vendor, model) {
-  const exact = pricing.find(p => p.vendor === vendor && p.model === model && (p.matchType || 'exact') === 'exact')
+/**
+ * 选价：先按「精确模型 > 前缀 > 供应商通配」分档，同档内只看在该时刻生效的，
+ * 再挑最具体的一条。模型会涨价降价、会分峰谷，所以选价必须带时刻。
+ */
+function priceFor(pricing, vendor, model, ts, timezone) {
+  const at = ts ?? Date.now()
+  const live = pricing.filter(p => p.vendor === vendor && priceValidAt(p, at, timezone))
+  const exact = bestPrice(live.filter(p => p.model === model && (p.matchType || 'exact') === 'exact'))
   if (exact) return exact
-  const prefix = pricing.filter(p => p.vendor === vendor && (p.matchType || 'exact') === 'prefix' && model.startsWith(p.model)).sort((a, b) => b.model.length - a.model.length)[0]
-  if (prefix) return prefix
-  return pricing.find(p => p.vendor === vendor && (!p.model || p.model === '*')) || null
+  const prefixed = live.filter(p => (p.matchType || 'exact') === 'prefix' && p.model && model.startsWith(p.model))
+  if (prefixed.length) {
+    const longest = Math.max(...prefixed.map(p => p.model.length))
+    const best = bestPrice(prefixed.filter(p => p.model.length === longest))
+    if (best) return best
+  }
+  return bestPrice(live.filter(p => !p.model || p.model === '*'))
 }
-function eventCost(event, pricing) {
-  const p = priceFor(pricing, event.vendor, event.model)
+function eventCost(event, pricing, timezone) {
+  const p = priceFor(pricing, event.vendor, event.model, event.ts, timezone)
   if (!p) return { total: 0, known: false, currency: 'USD' }
   const per = key => safeNumber(p[key]) / 1_000_000
   const input = event.inputTokens * per('inputPer1M')
@@ -149,7 +362,7 @@ function eventCost(event, pricing) {
   const cacheWrite = event.cacheWriteTokens * per('cacheWritePer1M')
   const output = event.outputTokens * per('outputPer1M')
   const reasoning = event.reasoningTokens * per('reasoningPer1M')
-  return { total: input + cacheRead + cacheWrite + output + reasoning, known: true, currency: text(p.currency, 'USD'), input, cacheRead, cacheWrite, output, reasoning }
+  return { total: input + cacheRead + cacheWrite + output + reasoning, known: true, currency: text(p.currency, 'USD'), input, cacheRead, cacheWrite, output, reasoning, priceId: p.id, priceLabel: text(p.label) }
 }
 
 export function apply(ctx) {
@@ -387,7 +600,7 @@ export function apply(ctx) {
     const out = { calls: 0, errors: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, reasoningTokens: 0, totalTokens: 0, cost: 0, costInput: 0, costOutput: 0, costCacheRead: 0, costCacheWrite: 0, costReasoning: 0, pricedCalls: 0, durationMs: 0, ttftMs: 0, ttftCount: 0, speed: 0, speedCount: 0, contextPeakTokens: 0, contextWindowTokens: 0 }
     for (const raw of list) {
       const e = decorate(raw)
-      const c = eventCost(e, pricing)
+      const c = eventCost(e, pricing, settings.timezone)
       out.calls += 1; out.errors += statusIsError(e.status) ? 1 : 0
       out.inputTokens += safeNumber(e.inputTokens); out.outputTokens += safeNumber(e.outputTokens); out.cacheReadTokens += safeNumber(e.cacheReadTokens); out.cacheWriteTokens += safeNumber(e.cacheWriteTokens); out.reasoningTokens += safeNumber(e.reasoningTokens); out.totalTokens += safeNumber(e.totalTokens)
       out.cost += c.total; out.costInput += safeNumber(c.input); out.costOutput += safeNumber(c.output); out.costCacheRead += safeNumber(c.cacheRead); out.costCacheWrite += safeNumber(c.cacheWrite); out.costReasoning += safeNumber(c.reasoning); out.pricedCalls += c.known ? 1 : 0; out.durationMs += safeNumber(e.durationMs)
@@ -451,7 +664,7 @@ export function apply(ctx) {
     const esc = value => { const s = String(value ?? ''); return /^[=+\-@]/.test(s) ? "'" + s : (/[",\n]/.test(s) ? '"' + s.replaceAll('"', '""') + '"' : s) }
     const lines = [header.join(',')]
     for (const e of list) {
-      const p = dateParts(e.ts, timezone || settings.timezone); const c = eventCost(e, pricing)
+      const p = dateParts(e.ts, timezone || settings.timezone); const c = eventCost(e, pricing, timezone || settings.timezone)
       lines.push([p.date, p.hour, e.workspaceName, e.workspacePath, e.projectName, e.projectRootPath, e.vendor, e.model, e.status, 1, e.inputTokens, e.outputTokens, e.cacheReadTokens, e.cacheWriteTokens, e.reasoningTokens, e.totalTokens, c.total, c.currency, e.durationMs, e.ttftMs ?? '', e.tokensPerSec ?? '', e.contextPeakTokens, e.contextWindowTokens].map(esc).join(','))
     }
     return '\ufeff' + lines.join('\n') + '\n'
@@ -483,7 +696,65 @@ export function apply(ctx) {
       }
       if (req.method === 'DELETE' && path === '/projects') { const body = await parseJsonBody(req); projects = projects.filter(p => p.id !== text(body.id)); saveCatalog(); return json(res, 200, response({ deleted: true })) }
       if (req.method === 'GET' && path === '/pricing') return json(res, 200, response(pricing))
-      if (req.method === 'POST' && path === '/pricing') { const body = await parseJsonBody(req); const p = { id: text(body.id) || 'price-' + hash(text(body.vendor) + '\0' + text(body.model) + Date.now()), vendor: text(body.vendor).trim(), model: text(body.model).trim() || '*', matchType: body.matchType === 'prefix' ? 'prefix' : 'exact', currency: text(body.currency, settings.currency), inputPer1M: safeNumber(body.inputPer1M), outputPer1M: safeNumber(body.outputPer1M), cacheReadPer1M: safeNumber(body.cacheReadPer1M), cacheWritePer1M: safeNumber(body.cacheWritePer1M), reasoningPer1M: safeNumber(body.reasoningPer1M), updatedAt: now() }; if (!p.vendor) return json(res, 400, errorResponse('vendor 不能为空')); pricing = [...pricing.filter(x => x.id !== p.id), p]; saveCatalog(); return json(res, 200, response(p)) }
+      if (req.method === 'POST' && path === '/pricing') {
+        const body = await parseJsonBody(req)
+        const p = normalizePrice(body, null, settings.currency)
+        if (!p.vendor) return json(res, 400, errorResponse('供应商不能为空'))
+        if (p.effectiveFrom && p.effectiveTo && p.effectiveFrom > p.effectiveTo) return json(res, 400, errorResponse('生效起始日期不能晚于截止日期'))
+        pricing = [...pricing.filter(x => x.id !== p.id), p]
+        saveCatalog()
+        return json(res, 200, response(p))
+      }
+      // 编辑：模型会涨价降价，改价必须是原地改，不是「删了重加」
+      if (req.method === 'PUT' && path === '/pricing') {
+        const body = await parseJsonBody(req)
+        const id = text(body.id).trim()
+        const existing = pricing.find(x => x.id === id)
+        if (!existing) return json(res, 404, errorResponse('定价条目不存在', 'NOT_FOUND'))
+        const p = normalizePrice(body, existing, settings.currency)
+        if (!p.vendor) return json(res, 400, errorResponse('供应商不能为空'))
+        if (p.effectiveFrom && p.effectiveTo && p.effectiveFrom > p.effectiveTo) return json(res, 400, errorResponse('生效起始日期不能晚于截止日期'))
+        pricing = pricing.map(x => (x.id === id ? p : x))
+        saveCatalog()
+        return json(res, 200, response(p))
+      }
+      // 供应商/模型目录：配置里有什么 + 事件里实际跑过什么，供前端下拉选择
+      if (req.method === 'GET' && path === '/catalog') {
+        const configured = readProviderCatalog()
+        const byVendor = new Map()
+        const touch = id => {
+          if (!byVendor.has(id)) byVendor.set(id, { id, displayName: id, baseURL: '', host: '', api: '', apiKeyEnv: '', configured: false, inferred: false, calls: 0, firstSeen: null, lastSeen: null, models: new Map() })
+          return byVendor.get(id)
+        }
+        for (const c of configured) {
+          const v = touch(c.id)
+          v.displayName = c.displayName || c.id
+          v.baseURL = c.baseURL
+          v.host = hostOf(c.baseURL)
+          v.api = c.api
+          v.apiKeyEnv = c.apiKeyEnv
+          v.configured = true
+          if (!v.baseURL && WELL_KNOWN_HOSTS[c.id]) { v.baseURL = WELL_KNOWN_HOSTS[c.id]; v.host = hostOf(v.baseURL); v.inferred = true }
+          for (const m of c.models) if (!v.models.has(m)) v.models.set(m, { id: m, calls: 0, configured: true, lastSeen: null })
+        }
+        for (const raw of events.values()) {
+          const v = touch(text(raw.vendor, 'unknown'))
+          if (!v.baseURL && WELL_KNOWN_HOSTS[v.id]) { v.baseURL = WELL_KNOWN_HOSTS[v.id]; v.host = hostOf(v.baseURL); v.inferred = true }
+          v.calls += 1
+          const ts = text(raw.ts) || null
+          if (ts && (!v.lastSeen || ts > v.lastSeen)) v.lastSeen = ts
+          if (ts && (!v.firstSeen || ts < v.firstSeen)) v.firstSeen = ts
+          const model = text(raw.model, 'unknown')
+          if (!v.models.has(model)) v.models.set(model, { id: model, calls: 0, configured: false, lastSeen: null })
+          const m = v.models.get(model)
+          m.calls += 1
+          if (ts && (!m.lastSeen || ts > m.lastSeen)) m.lastSeen = ts
+        }
+        const vendors = [...byVendor.values()]
+          .map(v => ({ ...v, models: [...v.models.values()].sort((a, b) => b.calls - a.calls || a.id.localeCompare(b.id)) }))
+          .sort((a, b) => b.calls - a.calls || a.id.localeCompare(b.id))
+        return json(res, 200, response({ vendors }))
+      }
       if (req.method === 'DELETE' && path === '/pricing') { const body = await parseJsonBody(req); pricing = pricing.filter(p => p.id !== text(body.id)); saveCatalog(); return json(res, 200, response({ deleted: true })) }
       if (req.method === 'POST' && path === '/rebuild') { void backfill(); return json(res, 202, response({ started: true })) }
       if (req.method === 'GET' && path === '/overview') { 

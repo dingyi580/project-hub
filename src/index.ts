@@ -13,7 +13,8 @@ import type LlmService from '@deepseek-ai/dsh-llm'
 import { createUserMessage, ReasoningEffortId } from '@deepseek-ai/dsh-llm'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { extractSessionEventText } from '@deepseek-ai/dsh-session-query'
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { spawnSync } from 'node:child_process'
 import { dirname, join } from 'node:path'
 import { homedir } from 'node:os'
 import type { IncomingMessage, ServerResponse } from 'node:http'
@@ -23,13 +24,33 @@ import z from 'schemastery'
 
 export type ProjectStatus = 'idea' | 'active' | 'paused' | 'done'
 
+export type EntryKind = 'manual' | 'auto-archive' | 'git-commit'
+
+/** 一条 Git 提交的归档快照——项目进展的主记录形态。 */
+export interface CommitInfo {
+  hash: string // 完整 sha
+  short: string
+  repo: string // 仓库绝对路径
+  repoName: string
+  branch?: string
+  author: string
+  at: string // 作者时间 ISO
+  subject: string
+  body?: string
+  files: number
+  insertions: number
+  deletions: number
+  fileList?: string[] // 最多 12 条，供详情展开
+}
+
 export interface ProgressEntry {
   id: string
   at: string // ISO
-  kind: 'manual' | 'auto-archive'
+  kind: EntryKind
   source?: string // 来源工作区标题/路径
   sessionId?: string
   text: string
+  commit?: CommitInfo // kind === 'git-commit' 时有
 }
 
 export interface Project {
@@ -39,6 +60,10 @@ export interface Project {
   status: ProjectStatus
   progress: number // 0-100
   workspaces: string[] // 绑定的 workspace id
+  /** 显式绑定的 Git 仓库绝对路径；为空时按 workspaces 自动探测。 */
+  repos?: string[]
+  /** 上次 Git 同步的截止时间；下次从这里往后拉，首轮回看 lookbackDays。 */
+  lastGitSyncAt?: string | null
   createdAt: string
   updatedAt: string
   log: ProgressEntry[]
@@ -57,6 +82,9 @@ interface Store {
   unassigned: UnassignedItem[]
   meta: { lastArchiveAt: string | null }
 }
+
+/** 与宿主 JsonValue 结构等价的本地别名——工具返回值必须落在这个形状里。 */
+type JsonLike = string | number | boolean | null | JsonLike[] | { [key: string]: JsonLike }
 
 const STATUSES: ProjectStatus[] = ['idea', 'active', 'paused', 'done']
 const API_PREFIX = '/dsh-project-hub/api'
@@ -82,11 +110,20 @@ export const inject = ['timer', 'llm', 'tools', 'webServer', 'sessionQuery', 'wo
 export interface Config {
   autoArchive: boolean
   archiveIntervalHours: number
+  /** 同步时是否抓取绑定仓库的 Git 提交（项目进展的主记录）。 */
+  gitSync: boolean
+  /** 首轮 Git 同步回看天数。 */
+  gitLookbackDays: number
+  /** 工作区下自动探测仓库的扫描深度（1=只看工作区本身与直接子目录）。 */
+  gitScanDepth: number
 }
 
 export const Config = z.object({
   autoArchive: z.boolean().default(true),
   archiveIntervalHours: z.number().min(1).default(24),
+  gitSync: z.boolean().default(true),
+  gitLookbackDays: z.number().min(1).default(30),
+  gitScanDepth: z.number().min(1).max(3).default(2),
 })
 
 // ═══ 存储 ═══
@@ -115,6 +152,144 @@ function projectSummary(p: Project) {
   return { id: p.id, name: p.name, status: p.status, progress: p.progress, updatedAt: p.updatedAt, logCount: p.log.length }
 }
 
+// ═══ Git 层 ═══
+// 项目进展的主记录是「仓库里发生了什么」，不是「跑过哪些会话」。
+// 这一层只读，绝不写仓库：git log / status / rev-parse 三个只读命令。
+
+const SKIP_DIRS = new Set(['node_modules', 'lib', 'dist', 'build', 'out', 'target', 'vendor', '.venv', 'venv', '__pycache__', 'Library', 'System'])
+const GIT_TIMEOUT_MS = 15_000
+const REC = '\x1e' // 提交记录分隔
+const FLD = '\x1f' // 字段分隔
+
+/** 只读地跑一条 git 命令；失败返回 null 而不是抛（仓库可能被删/损坏）。 */
+function git(repo: string, args: string[]): string | null {
+  try {
+    const r = spawnSync('git', ['--no-pager', ...args], {
+      cwd: repo, encoding: 'utf8', timeout: GIT_TIMEOUT_MS, maxBuffer: 32 * 1024 * 1024,
+      env: { ...process.env, GIT_OPTIONAL_LOCKS: '0', GIT_TERMINAL_PROMPT: '0' },
+    })
+    if (r.error || r.status !== 0) return null
+    return String(r.stdout ?? '')
+  } catch {
+    return null
+  }
+}
+
+function isRepo(dir: string): boolean {
+  try { return existsSync(join(dir, '.git')) } catch { return false }
+}
+
+/**
+ * 从工作区路径探测 Git 仓库。工作区本身是仓库就用它；否则往下扫 depth 层
+ * （`~/Downloads` 这种「一个目录装十几个项目」的工作区必须往下看一层才有东西）。
+ * 命中仓库即停，不进入仓库内部找嵌套仓库。
+ */
+function discoverRepos(roots: string[], depth: number): string[] {
+  const found: string[] = []
+  const seen = new Set<string>()
+  const walk = (dir: string, left: number): void => {
+    if (seen.has(dir)) return
+    seen.add(dir)
+    if (isRepo(dir)) { found.push(dir); return }
+    if (left <= 0) return
+    let entries: Array<{ name: string; isDirectory(): boolean }>
+    try { entries = readdirSync(dir, { withFileTypes: true }) } catch { return }
+    for (const e of entries) {
+      if (!e.isDirectory()) continue
+      if (e.name.startsWith('.') || SKIP_DIRS.has(e.name)) continue
+      walk(join(dir, e.name), left - 1)
+    }
+  }
+  for (const r of roots) if (r) walk(r, depth)
+  return found
+}
+
+/** 仓库当前状态：分支、未提交改动、与上游的领先/落后。用于「有没有东西没提交」。 */
+function repoStatus(repo: string): { branch: string; dirty: number; ahead: number; behind: number; lastCommitAt: string | null; lastSubject: string } {
+  const branch = (git(repo, ['rev-parse', '--abbrev-ref', 'HEAD']) ?? '').trim() || '(detached)'
+  const porcelain = git(repo, ['status', '--porcelain']) ?? ''
+  const dirty = porcelain.split('\n').filter((l) => l.trim()).length
+  let ahead = 0
+  let behind = 0
+  const counts = git(repo, ['rev-list', '--left-right', '--count', 'HEAD...@{upstream}'])
+  if (counts) {
+    const [a, b] = counts.trim().split(/\s+/).map((n) => Number(n) || 0)
+    ahead = a ?? 0
+    behind = b ?? 0
+  }
+  const head = git(repo, ['log', '-1', '--date=iso-strict', '--pretty=format:%aI' + FLD + '%s'])
+  let lastCommitAt: string | null = null
+  let lastSubject = ''
+  if (head) {
+    const [at, subject] = head.split(FLD)
+    lastCommitAt = at ? new Date(at).toISOString() : null
+    lastSubject = subject ?? ''
+  }
+  return { branch, dirty, ahead, behind, lastCommitAt, lastSubject }
+}
+
+/**
+ * 拉某仓库在 [since, until] 内的提交（本地所有分支，不含远端引用）。
+ * 记录用 \x1e 分隔、字段用 \x1f 分隔，后面跟 --numstat 的行——提交信息里
+ * 出现换行也不会串行。
+ */
+function repoCommits(repo: string, sinceIso: string, untilIso?: string): CommitInfo[] {
+  const repoName = repo.split('/').filter(Boolean).pop() ?? repo
+  const branch = (git(repo, ['rev-parse', '--abbrev-ref', 'HEAD']) ?? '').trim() || undefined
+  const args = [
+    'log', '--branches', '--numstat', '--date=iso-strict',
+    '--pretty=format:' + REC + '%H' + FLD + '%aI' + FLD + '%an' + FLD + '%s' + FLD + '%b' + FLD,
+    '--since=' + sinceIso,
+  ]
+  if (untilIso) args.push('--until=' + untilIso)
+  const out = git(repo, args)
+  if (!out) return []
+  const commits: CommitInfo[] = []
+  for (const chunk of out.split(REC)) {
+    if (!chunk.trim()) continue
+    const cut = chunk.indexOf(FLD + '\n')
+    const headPart = cut >= 0 ? chunk.slice(0, cut) : chunk
+    const statPart = cut >= 0 ? chunk.slice(cut + 2) : ''
+    const [hash, at, author, subject, body] = headPart.split(FLD)
+    if (!hash) continue
+    let insertions = 0
+    let deletions = 0
+    const fileList: string[] = []
+    for (const line of statPart.split('\n')) {
+      if (!line.trim()) continue
+      const [add, del, ...pathParts] = line.split('\t')
+      if (pathParts.length === 0) continue
+      insertions += Number(add) || 0
+      deletions += Number(del) || 0
+      if (fileList.length < 12) fileList.push(pathParts.join('\t'))
+    }
+    const files = statPart.split('\n').filter((l) => l.includes('\t')).length
+    commits.push({
+      hash,
+      short: hash.slice(0, 8),
+      repo,
+      repoName,
+      branch,
+      author: (author ?? '').trim(),
+      at: at ? new Date(at).toISOString() : new Date().toISOString(),
+      subject: (subject ?? '').trim(),
+      body: (body ?? '').trim().slice(0, 600) || undefined,
+      files,
+      insertions,
+      deletions,
+      fileList: fileList.length ? fileList : undefined,
+    })
+  }
+  return commits
+}
+
+/** 提交摘要行——时间线上直接读得懂「这次改了什么」。 */
+function commitText(c: CommitInfo): string {
+  const stat = c.files > 0 ? ` （${c.files} 文件 +${c.insertions}/-${c.deletions}）` : ''
+  return `${c.repoName} · ${c.short} ${c.subject}${stat}`
+}
+
+
 // ═══ 主装配 ═══
 
 export function apply(ctx: AppContext, config: Config): void {
@@ -136,6 +311,8 @@ export function apply(ctx: AppContext, config: Config): void {
       status: STATUSES.includes(input.status as ProjectStatus) ? (input.status as ProjectStatus) : 'idea',
       progress: Math.max(0, Math.min(100, Number(input.progress ?? 0) || 0)),
       workspaces: Array.isArray(input.workspaces) ? input.workspaces.filter((w) => typeof w === 'string') : [],
+      repos: [],
+      lastGitSyncAt: null,
       createdAt: nowIso(),
       updatedAt: nowIso(),
       log: [],
@@ -158,26 +335,87 @@ export function apply(ctx: AppContext, config: Config): void {
     if (patch.status !== undefined && STATUSES.includes(patch.status)) p.status = patch.status
     if (patch.progress !== undefined) p.progress = Math.max(0, Math.min(100, Number(patch.progress) || 0))
     if (patch.workspaces !== undefined && Array.isArray(patch.workspaces)) p.workspaces = patch.workspaces.filter((w) => typeof w === 'string')
+    if (patch.repos !== undefined && Array.isArray(patch.repos)) p.repos = patch.repos.filter((r) => typeof r === 'string' && r.trim()).map((r) => r.trim())
     p.updatedAt = nowIso()
     save()
     return p
   }
 
-  function addLog(id: string, text: string, kind: ProgressEntry['kind'] = 'manual', source?: string, sessionId?: string): ProgressEntry {
+  function addLog(id: string, text: string, kind: EntryKind = 'manual', source?: string, sessionId?: string, commit?: CommitInfo): ProgressEntry {
     const p = findProject(id)
     const entry: ProgressEntry = {
       id: 'E' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
-      at: nowIso(),
+      // Git 条目用提交时间，别用「归档发生的时间」——时间线要按事情发生的顺序排
+      at: commit?.at ?? nowIso(),
       kind,
       source,
       sessionId,
       text: String(text ?? '').trim(),
+      commit,
     }
     if (!entry.text) throw new Error('动态内容不能为空')
     p.log.push(entry)
-    p.updatedAt = entry.at
+    p.updatedAt = nowIso()
     save()
     return entry
+  }
+
+  // ─── Git 同步 ───
+
+  /** 项目实际关联的仓库：显式绑定优先，否则从绑定工作区探测。 */
+  function reposOf(p: Project): string[] {
+    if (p.repos && p.repos.length > 0) return p.repos.filter((r) => isRepo(r))
+    const wsList = ctx.workspaceRegistry.list()
+    const roots = p.workspaces
+      .map((id) => wsList.find((w) => w.id === id)?.path)
+      .filter((x): x is string => Boolean(x))
+    return discoverRepos(roots, config.gitScanDepth)
+  }
+
+  /** 项目下每个仓库的当前状态，供面板显示「有没有东西没提交」。 */
+  function repoReport(p: Project): Array<{ path: string; name: string } & ReturnType<typeof repoStatus>> {
+    return reposOf(p).map((repo) => ({
+      path: repo,
+      name: repo.split('/').filter(Boolean).pop() ?? repo,
+      ...repoStatus(repo),
+    }))
+  }
+
+  /**
+   * 把绑定仓库里的新提交写进项目时间线。按 commit hash 去重，所以重复点同步
+   * 不会灌重复条目；首轮回看 gitLookbackDays 天。
+   */
+  function syncGit(p: Project, opts: { full?: boolean } = {}): { added: number; repos: number; scanned: number } {
+    if (!config.gitSync) return { added: 0, repos: 0, scanned: 0 }
+    const repos = reposOf(p)
+    if (repos.length === 0) return { added: 0, repos: 0, scanned: 0 }
+    const lookbackMs = config.gitLookbackDays * 86400000
+    const since = opts.full || !p.lastGitSyncAt
+      ? new Date(Date.now() - lookbackMs).toISOString()
+      : p.lastGitSyncAt
+    const known = new Set(p.log.map((e) => e.commit?.hash).filter(Boolean) as string[])
+    let added = 0
+    let scanned = 0
+    const fresh: CommitInfo[] = []
+    for (const repo of repos) {
+      for (const c of repoCommits(repo, since)) {
+        scanned += 1
+        if (known.has(c.hash)) continue
+        known.add(c.hash)
+        fresh.push(c)
+      }
+    }
+    fresh.sort((a, b) => Date.parse(a.at) - Date.parse(b.at)) // 老的先入，时间线才顺
+    for (const c of fresh) {
+      try {
+        addLog(p.id, commitText(c), 'git-commit', c.repoName, undefined, c)
+        added += 1
+      } catch { /* 项目可能已被删 */ }
+    }
+    p.lastGitSyncAt = nowIso()
+    p.updatedAt = nowIso()
+    save()
+    return { added, repos: repos.length, scanned }
   }
 
   // ─── 工具层（对话内可用）───
@@ -186,6 +424,9 @@ export function apply(ctx: AppContext, config: Config): void {
     schema: { type: 'json', description: 'JSON 结果' } as const,
     render: (_a: unknown, value: unknown) => [{ type: 'text', text: JSON.stringify(value, null, 2) }] as Array<{ type: 'text'; text: string }>,
   }
+
+  /** 工具返回值要满足 JsonValue（纯 JSON 结构）；接口对象过一遍序列化即可。 */
+  const asJson = <T,>(value: T): JsonLike => JSON.parse(JSON.stringify(value))
 
   ctx.effect(() => ctx.tools.register(defineTool({
     name: 'project_create',
@@ -198,7 +439,7 @@ export function apply(ctx: AppContext, config: Config): void {
     },
     output: jsonOut,
     async execute(args) {
-      return createProject(args as { name: string; description?: string; status?: ProjectStatus; workspaces?: string[] })
+      return asJson(createProject(args as { name: string; description?: string; status?: ProjectStatus; workspaces?: string[] }))
     },
   })), name + ': tool project_create')
 
@@ -229,7 +470,7 @@ export function apply(ctx: AppContext, config: Config): void {
     output: jsonOut,
     async execute(args) {
       const { id, ...patch } = args as { id: string } & Partial<Project>
-      return updateProject(id, patch)
+      return asJson(updateProject(id, patch))
     },
   })), name + ': tool project_update')
 
@@ -243,7 +484,7 @@ export function apply(ctx: AppContext, config: Config): void {
     output: jsonOut,
     async execute(args) {
       const a = args as { id: string; text: string }
-      return addLog(a.id, a.text)
+      return asJson(addLog(a.id, a.text))
     },
   })), name + ': tool project_log')
 
@@ -251,10 +492,10 @@ export function apply(ctx: AppContext, config: Config): void {
 
   // 观察面：捕获主模型路由（waterfall 必须 next() 委托）
   let lastRoute: { provider: string; model: string } | null = null
-  ctx.on('llm/stream', (options: { provider: string; model: string }, next: () => unknown) => {
+  ctx.on('llm/stream', ((options: { provider: string; model: string }, next: () => unknown) => {
     lastRoute = { provider: options.provider, model: options.model }
-    return next()
-  })
+    return next() // waterfall 必须原样委托，否则整条生成链断掉
+  }) as never)
 
   async function summarizeBatch(items: Array<{ title: string; digest: string }>): Promise<string[]> {
     if (!lastRoute || items.length === 0) return items.map((i) => i.title)
@@ -301,19 +542,32 @@ export function apply(ctx: AppContext, config: Config): void {
     return { title, digest }
   }
 
-  async function runArchive(force = false): Promise<{ archived: number; unassigned: number; skipped: boolean }> {
+  async function runArchive(force = false): Promise<{ archived: number; unassigned: number; gitAdded: number; repos: number; skipped: boolean }> {
     const intervalMs = config.archiveIntervalHours * 3600 * 1000
     const lastAt = store.meta.lastArchiveAt ? Date.parse(store.meta.lastArchiveAt) : 0
     const now = Date.now()
-    if (!force && now - lastAt < intervalMs) return { archived: 0, unassigned: 0, skipped: true }
+    if (!force && now - lastAt < intervalMs) return { archived: 0, unassigned: 0, gitAdded: 0, repos: 0, skipped: true }
     const since = lastAt || now - intervalMs // 首轮回看一个周期
+
+    // Git 先行：项目进展以仓库提交为准，会话摘要只是补充
+    let gitAdded = 0
+    let repoCount = 0
+    for (const p of store.projects) {
+      try {
+        const r = syncGit(p)
+        gitAdded += r.added
+        repoCount += r.repos
+      } catch (e) {
+        ctx.logger?.warn?.('[' + name + '] Git 同步失败 ' + p.id, e)
+      }
+    }
 
     let records: Array<{ header: any }> = []
     try {
       records = await ctx.sessionQuery.listSessions()
     } catch (e) {
       ctx.logger?.warn?.('[' + name + '] listSessions 失败', e)
-      return { archived: 0, unassigned: 0, skipped: true }
+      return { archived: 0, unassigned: 0, gitAdded, repos: repoCount, skipped: true }
     }
     const recent = records.filter((r) => {
       const h = r.header ?? {}
@@ -362,8 +616,8 @@ export function apply(ctx: AppContext, config: Config): void {
     store.unassigned = store.unassigned.slice(-50)
     store.meta.lastArchiveAt = new Date(now).toISOString()
     save()
-    ctx.logger?.info?.('[' + name + '] 归档完成：归档 ' + archived + ' 条，未分配 ' + unassigned.length + ' 条')
-    return { archived, unassigned: unassigned.length, skipped: false }
+    ctx.logger?.info?.('[' + name + '] 归档完成：Git ' + gitAdded + ' 条（' + repoCount + ' 个仓库），会话 ' + archived + ' 条，未分配 ' + unassigned.length + ' 条')
+    return { archived, unassigned: unassigned.length, gitAdded, repos: repoCount, skipped: false }
   }
 
   if (config.autoArchive) {
@@ -425,6 +679,42 @@ export function apply(ctx: AppContext, config: Config): void {
         }
         if (req.method === 'POST' && path === '/archive') {
           return send(res, 200, { ok: true, ...(await runArchive(true)) })
+        }
+        if (req.method === 'GET' && path === '/project/repos') {
+          const p = findProject(String(url.searchParams.get('id') ?? ''))
+          return send(res, 200, { ok: true, repos: repoReport(p), pinned: p.repos ?? [], lastGitSyncAt: p.lastGitSyncAt ?? null })
+        }
+        if (req.method === 'POST' && path === '/project/sync') {
+          const body = await readBody(req)
+          const p = findProject(String(body.id ?? ''))
+          return send(res, 200, { ok: true, ...syncGit(p, { full: Boolean(body.full) }) })
+        }
+        // 归入卷宗：写进项目 + 从未归档箱移除（缺了后一半就会「这头有那头也有」）
+        if (req.method === 'POST' && path === '/unassigned/assign') {
+          const body = await readBody(req)
+          const sessionId = String(body.sessionId ?? '')
+          const p = findProject(String(body.id ?? ''))
+          const item = store.unassigned.find((u) => u.sessionId === sessionId)
+          if (!item) return send(res, 404, { ok: false, error: '该会话不在未归档箱里' })
+          let entry: ProgressEntry | null = null
+          if (!p.log.some((e) => e.sessionId === sessionId)) {
+            entry = addLog(p.id, item.title, 'auto-archive', item.workspace, sessionId)
+          }
+          store.unassigned = store.unassigned.filter((u) => u.sessionId !== sessionId)
+          save()
+          // 归档完就把这个项目的 Git 提交拉进来——「归档完一条 Git 记录都没有」的正解
+          let git = { added: 0, repos: 0, scanned: 0 }
+          try { git = syncGit(p) } catch { /* 仓库异常不该挡住归档 */ }
+          return send(res, 200, { ok: true, entry, gitAdded: git.added, repos: git.repos })
+        }
+        if (req.method === 'POST' && path === '/unassigned/dismiss') {
+          const body = await readBody(req)
+          const sessionId = String(body.sessionId ?? '')
+          const n = store.unassigned.length
+          store.unassigned = store.unassigned.filter((u) => u.sessionId !== sessionId)
+          if (store.unassigned.length === n) return send(res, 404, { ok: false, error: '该会话不在未归档箱里' })
+          save()
+          return send(res, 200, { ok: true })
         }
         return send(res, 404, { ok: false, error: 'not found' })
       } catch (e) {
