@@ -534,43 +534,134 @@ function ensureStyles(): void {
     .dsh-ph-empty-icon { font-size: 52px; margin-bottom: 14px; opacity: 0.85; }
     .dsh-ph-empty-text { font-size: 16px; color: #eed299; font-weight: 700; font-family: Georgia, serif; }
 
-    /* ═══ 典藏计量司（用量分析页面，样式沿用原插件，仅作用域收进 .dsh-ph-ua）═══ */
-    .dsh-ph-ua { min-width: 0; max-width: 100%; font: 13px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; color: #e7eef8; }
-    .dsh-ph-ua .dsh-ua-toolbar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 14px; color: #9ab0da; }
-    .dsh-ph-ua select, .dsh-ph-ua input { background: #0d1b2e; border: 1px solid #355574; color: #dcecff; border-radius: 5px; padding: 7px; max-width: 100%; }
-    .dsh-ph-ua .dsh-ua-btn { border: 1px solid #355574; background: #142943; color: #dcecff; border-radius: 6px; padding: 7px 11px; cursor: pointer; font-family: Georgia, serif; }
-    .dsh-ph-ua .dsh-ua-btn:hover { background: #1c395d; }
-    .dsh-ph-ua .dsh-ua-kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(125px, 1fr)); gap: 9px; margin-bottom: 14px; }
-    .dsh-ph-ua .dsh-ua-card { background: #0d1b2e; border: 1px solid #203b58; border-radius: 8px; padding: 11px; min-width: 0; overflow: hidden; }
-    .dsh-ph-ua .dsh-ua-card b { font-size: 18px; display: block; color: #fff; }
-    .dsh-ph-ua .dsh-ua-card span { color: #8ea6bf; font-size: 11px; }
-    .dsh-ph-ua .dsh-ua-panel { background: #0d1b2e; border: 1px solid #203b58; border-radius: 8px; margin: 12px 0; overflow: hidden; min-width: 0; }
-    .dsh-ph-ua .dsh-ua-panel h3 { font-size: 13px; margin: 0; padding: 11px 13px; border-bottom: 1px solid #203b58; color: #eed299; font-family: Georgia, serif; }
-    /* 宽内容（53 列热力图、nowrap 表格）只在自己面板里横向滚动，绝不外溢挤压左栏 */
-    .dsh-ph-ua .dsh-ua-panel-body { padding: 12px; overflow-x: auto; }
-    .dsh-ph-ua .dsh-ua-chart { height: 145px; display: flex; align-items: end; gap: 3px; padding: 8px 2px 24px; min-width: 0; }
-    .dsh-ph-ua .dsh-ua-bar { min-width: 5px; flex: 1; background: #39b87f; border-radius: 3px 3px 0 0; position: relative; }
-    .dsh-ph-ua .dsh-ua-bar i { position: absolute; bottom: -20px; left: 50%; transform: translateX(-50%); font-style: normal; font-size: 9px; color: #7089a3; white-space: nowrap; }
-    .dsh-ph-ua .dsh-ua-heat { display: grid; grid-template-columns: repeat(53, minmax(7px, 1fr)); grid-auto-flow: column; grid-template-rows: repeat(7, 11px); gap: 3px; min-width: 530px; }
-    .dsh-ph-ua .dsh-ua-cell { border-radius: 2px; background: #16304a; min-width: 7px; }
-    .dsh-ph-ua .dsh-ua-cell[data-v="1"] { background: #1c5e4c; }
-    .dsh-ph-ua .dsh-ua-cell[data-v="2"] { background: #218866; }
-    .dsh-ph-ua .dsh-ua-cell[data-v="3"] { background: #31b77d; }
-    .dsh-ph-ua .dsh-ua-cell[data-v="4"] { background: #69e3a2; }
-    .dsh-ph-ua .dsh-ua-table { width: 100%; border-collapse: collapse; font-size: 11px; }
-    .dsh-ph-ua .dsh-ua-table th, .dsh-ph-ua .dsh-ua-table td { padding: 7px 8px; text-align: right; border-bottom: 1px solid #1a314a; white-space: nowrap; }
+    /* ═══ 典藏计量司（用量分析页面 — 融入金鱼娘·皇家档案馆宫廷美学）═══ */
+    .dsh-ph-ua { min-width: 0; max-width: 100%; font: 13px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; color: #f8f6f0; }
+    .dsh-ph-ua .dsh-ua-toolbar {
+      display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-bottom: 18px; color: #eed299;
+      font-family: Georgia, 'Songti SC', serif;
+    }
+    .dsh-ph-ua select, .dsh-ph-ua input {
+      background: rgba(9, 19, 51, 0.8); border: 1px solid rgba(225, 207, 170, 0.28);
+      color: #f8f6f0; border-radius: 6px; padding: 7px 11px; max-width: 100%; outline: none;
+      transition: all 0.18s ease; font-family: -apple-system, sans-serif;
+    }
+    .dsh-ph-ua select:focus, .dsh-ph-ua input:focus {
+      border-color: #eed299; background: rgba(14, 28, 70, 0.95); box-shadow: 0 0 12px rgba(225, 191, 124, 0.25);
+    }
+    .dsh-ph-ua .dsh-ua-btn {
+      border: 1px solid rgba(225, 207, 170, 0.35); background: rgba(18, 35, 78, 0.7);
+      color: #f8f6f0; border-radius: 6px; padding: 7px 14px; cursor: pointer;
+      font-family: Georgia, 'Songti SC', serif; font-weight: 600; font-size: 12px;
+      box-shadow: 0 2px 6px rgba(0, 0, 0, 0.25), inset 0 1px 0 rgba(255, 255, 255, 0.1);
+      transition: all 0.2s cubic-bezier(0.16, 1, 0.3, 1);
+    }
+    .dsh-ph-ua .dsh-ua-btn:hover {
+      background: rgba(30, 56, 126, 0.85); border-color: rgba(238, 210, 153, 0.8); color: #fff;
+      transform: translateY(-1px); box-shadow: 0 4px 14px rgba(225, 191, 124, 0.25);
+    }
+    .dsh-ph-ua .dsh-ua-btn:active { transform: translateY(0); }
+
+    /* KPI 典藏指标晶石卡片 */
+    .dsh-ph-ua .dsh-ua-kpis {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 10px; margin-bottom: 18px;
+    }
+    .dsh-ph-ua .dsh-ua-card {
+      background: linear-gradient(135deg, rgba(20, 40, 95, 0.5) 0%, rgba(9, 20, 52, 0.65) 100%);
+      border: 1px solid rgba(225, 207, 170, 0.22); border-radius: 10px; padding: 12px 14px;
+      min-width: 0; overflow: hidden; backdrop-filter: blur(10px);
+      box-shadow: 0 4px 16px rgba(0, 0, 0, 0.25), inset 0 0 0 1px rgba(255, 255, 255, 0.04);
+      position: relative; transition: all 0.2s ease;
+    }
+    .dsh-ph-ua .dsh-ua-card:hover {
+      border-color: rgba(238, 210, 153, 0.6); transform: translateY(-2px);
+      box-shadow: 0 8px 24px rgba(2, 6, 20, 0.5), 0 0 12px rgba(225, 191, 124, 0.2);
+    }
+    .dsh-ph-ua .dsh-ua-card b {
+      font-size: 19px; display: block; color: #eed299; font-weight: 700;
+      font-family: Georgia, 'Times New Roman', serif; letter-spacing: 0.02em;
+      text-shadow: 0 0 10px rgba(238, 210, 153, 0.3);
+    }
+    .dsh-ph-ua .dsh-ua-card span { color: #9ab0da; font-size: 11px; font-weight: 500; font-family: Georgia, 'Songti SC', serif; }
+
+    /* 沉浸式典藏分析面板 */
+    .dsh-ph-ua .dsh-ua-panel {
+      background: linear-gradient(180deg, rgba(14, 28, 70, 0.7) 0%, rgba(8, 18, 48, 0.85) 100%);
+      border: 1px solid rgba(225, 207, 170, 0.25); border-radius: 12px; margin: 16px 0;
+      overflow: hidden; min-width: 0; backdrop-filter: blur(12px);
+      box-shadow: 0 8px 26px rgba(0, 0, 0, 0.35);
+    }
+    .dsh-ph-ua .dsh-ua-panel h3 {
+      font-size: 14px; font-weight: 700; margin: 0; padding: 13px 18px;
+      border-bottom: 1px solid rgba(225, 207, 170, 0.18); color: #fffdf8;
+      font-family: Georgia, 'Songti SC', serif; letter-spacing: 0.04em;
+      background: linear-gradient(90deg, rgba(197, 164, 104, 0.12) 0%, transparent 100%);
+      display: flex; align-items: center; gap: 8px;
+    }
+    .dsh-ph-ua .dsh-ua-panel-body { padding: 16px 18px; overflow-x: auto; }
+
+    /* 鎏金流光柱状图 */
+    .dsh-ph-ua .dsh-ua-chart {
+      height: 155px; display: flex; align-items: end; gap: 4px; padding: 10px 4px 28px; min-width: 0;
+      background: rgba(5, 12, 34, 0.4); border-radius: 8px; border: 1px solid rgba(225, 207, 170, 0.1);
+    }
+    .dsh-ph-ua .dsh-ua-bar {
+      min-width: 6px; flex: 1;
+      background: linear-gradient(180deg, #eed299 0%, #c5a468 45%, #7a5316 100%);
+      border-radius: 3px 3px 0 0; position: relative;
+      box-shadow: 0 0 8px rgba(238, 210, 153, 0.4);
+      transition: opacity 0.15s, transform 0.15s;
+    }
+    .dsh-ph-ua .dsh-ua-bar:hover {
+      transform: scaleY(1.05); filter: brightness(1.2);
+    }
+    .dsh-ph-ua .dsh-ua-bar i {
+      position: absolute; bottom: -22px; left: 50%; transform: translateX(-50%);
+      font-style: normal; font-size: 9px; color: #9ab0da; white-space: nowrap;
+      font-family: Georgia, serif;
+    }
+
+    /* 翡翠与金沙热力图 */
+    .dsh-ph-ua .dsh-ua-heat {
+      display: grid; grid-template-columns: repeat(53, minmax(8px, 1fr)); grid-auto-flow: column;
+      grid-template-rows: repeat(7, 12px); gap: 3px; min-width: 540px; padding: 4px;
+    }
+    .dsh-ph-ua .dsh-ua-cell {
+      border-radius: 2px; background: rgba(14, 28, 70, 0.6); min-width: 8px;
+      border: 1px solid rgba(225, 207, 170, 0.08); transition: transform 0.1s;
+    }
+    .dsh-ph-ua .dsh-ua-cell:hover { transform: scale(1.25); z-index: 2; }
+    .dsh-ph-ua .dsh-ua-cell[data-v="1"] { background: #1c4b5e; border-color: rgba(126, 231, 201, 0.3); }
+    .dsh-ph-ua .dsh-ua-cell[data-v="2"] { background: #267c69; border-color: rgba(126, 231, 201, 0.5); }
+    .dsh-ph-ua .dsh-ua-cell[data-v="3"] { background: #3ab789; box-shadow: 0 0 4px rgba(126, 231, 201, 0.5); }
+    .dsh-ph-ua .dsh-ua-cell[data-v="4"] { background: #eed299; box-shadow: 0 0 6px rgba(238, 210, 153, 0.8); }
+
+    /* 古典典藏表格 */
+    .dsh-ph-ua .dsh-ua-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+    .dsh-ph-ua .dsh-ua-table th, .dsh-ph-ua .dsh-ua-table td {
+      padding: 9px 12px; text-align: right; border-bottom: 1px solid rgba(225, 207, 170, 0.12);
+      white-space: nowrap; font-family: Georgia, 'Songti SC', serif;
+    }
+    .dsh-ph-ua .dsh-ua-table tr:hover td { background: rgba(225, 207, 170, 0.06); color: #fff; }
     .dsh-ph-ua .dsh-ua-table th:first-child, .dsh-ph-ua .dsh-ua-table td:first-child { text-align: left; }
-    .dsh-ph-ua .dsh-ua-table th { color: #92abc4; font-weight: 600; }
-    .dsh-ph-ua .dsh-ua-tree { border-left: 1px solid #294764; margin: 4px 0 0 12px; }
-    .dsh-ph-ua .dsh-ua-node { padding: 6px 9px; border-bottom: 1px solid #18304a; }
-    .dsh-ph-ua .dsh-ua-node strong { cursor: pointer; }
-    .dsh-ph-ua .dsh-ua-node small { color: #8ea6bf; margin-left: 8px; }
-    .dsh-ph-ua .dsh-ua-form { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
-    .dsh-ph-ua .dsh-ua-field { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
-    .dsh-ph-ua .dsh-ua-field label { font-size: 11px; color: #8ea6bf; }
+    .dsh-ph-ua .dsh-ua-table th {
+      color: #eed299; font-weight: 700; font-size: 11px; letter-spacing: 0.05em;
+      border-bottom: 1px solid rgba(225, 207, 170, 0.25); background: rgba(9, 19, 51, 0.5);
+    }
+
+    /* 树形节点 */
+    .dsh-ph-ua .dsh-ua-tree { border-left: 1px solid rgba(225, 207, 170, 0.3); margin: 6px 0 0 14px; }
+    .dsh-ph-ua .dsh-ua-node { padding: 8px 12px; border-bottom: 1px solid rgba(225, 207, 170, 0.1); }
+    .dsh-ph-ua .dsh-ua-node strong { cursor: pointer; color: #eed299; font-family: Georgia, serif; }
+    .dsh-ph-ua .dsh-ua-node strong:hover { color: #fff; text-decoration: underline; }
+    .dsh-ph-ua .dsh-ua-node small { color: #9ab0da; margin-left: 10px; }
+
+    /* 表单与交互 */
+    .dsh-ph-ua .dsh-ua-form { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+    .dsh-ph-ua .dsh-ua-field { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+    .dsh-ph-ua .dsh-ua-field label { font-size: 11px; font-weight: 700; color: #eed299; font-family: Georgia, serif; }
     .dsh-ph-ua .dsh-ua-field.full { grid-column: 1 / -1; }
-    .dsh-ph-ua .dsh-ua-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 12px; }
-    .dsh-ph-ua .dsh-ua-muted { color: #8ea6bf; }
+    .dsh-ph-ua .dsh-ua-actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 16px; }
+    .dsh-ph-ua .dsh-ua-muted { color: #9ab0da; font-size: 12px; }
     @media (max-width: 900px) { .dsh-ph-ua .dsh-ua-form { grid-template-columns: 1fr; } }
 
     /* 左栏计量司分栏与其下的动作按钮 */
@@ -1281,13 +1372,13 @@ function buildOverlay(close: () => void): HTMLElement {
       </div>
       <div class="dsh-ph-menu">
         <button class="dsh-ph-menu-item ${activeTab === 'ua-overview' && !detailId ? 'active' : ''}" data-tab="ua-overview">
-          <span>📊 总览与下钻</span>
+          <span>🔮 灵蕴总览·层级下钻</span>
         </button>
         <button class="dsh-ph-menu-item ${activeTab === 'ua-pricing' && !detailId ? 'active' : ''}" data-tab="ua-pricing">
-          <span>💰 模型定价</span>
+          <span>🪙 司库金律·模型定价</span>
         </button>
         <button class="dsh-ph-menu-item ${activeTab === 'ua-projects' && !detailId ? 'active' : ''}" data-tab="ua-projects">
-          <span>🗂️ 工作区 / 项目</span>
+          <span>🏛️ 工坊司务·工作区消耗</span>
         </button>
       </div>
       <div class="dsh-ph-aside-actions">
@@ -1745,9 +1836,9 @@ function buildOverlay(close: () => void): HTMLElement {
   function renderUsage(): void {
     content.innerHTML = ''
     const titleMap: Record<string, string> = {
-      'ua-overview': '典藏计量司 · 总览与下钻',
-      'ua-pricing': '典藏计量司 · 模型定价',
-      'ua-projects': '典藏计量司 · 工作区 / 项目',
+      'ua-overview': '🔮 典藏计量司 · 灵蕴总览与层级下钻',
+      'ua-pricing': '🪙 典藏计量司 · 司库金律与模型定价',
+      'ua-projects': '🏛️ 典藏计量司 · 工坊司务与工作区消耗',
     }
     const head = document.createElement('div')
     head.className = 'dsh-ph-content-header'

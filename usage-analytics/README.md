@@ -111,3 +111,26 @@ $DSH_HOME/usage-analytics/
 **当前版本**：0.1.0  
 **状态**：✅ 生产就绪  
 **最后更新**：2026-08-19
+
+## 安装（profile 装配）
+
+本包是 **host-only**，UI 由 `@dsh-external/dsh-project-hub` 的 client 渲染。
+必须走 **bundle 静态装配**（rc.8 下 super-injector 的运行时注入路径会让 entry 拿不到 fiber，boot 直接挂）：
+
+在 `~/.dsh/profiles/web/package.json` 里同时加两处——
+
+```jsonc
+"dsh": { "profile": { "bundles": [ /* … */ "@dsh-external/dsh-usage-analytics" ] } },
+"dependencies": {
+  "@dsh-external/dsh-usage-analytics": "link:/Users/madison/Downloads/dsh-project-hub/usage-analytics"
+}
+```
+
+然后 `launchctl kickstart -k gui/$(id -u)/com.deepseek.dsh-web` 重启。
+**不要**往 `~/.dsh/super-injector/registry.json` 里加本包。
+
+自检：`curl -s http://127.0.0.1:3080/usage-analytics/health` 应返回 `{"ok":true,…}`；
+返回 HTML 说明 host 没装上，路由落到了 SPA。
+
+> `cordis.patch.yml` 里的 `name:` 值必须加引号——`@` 开头的裸标量不是合法 YAML，
+> boot 会以 `failed to parse overlay … bad indentation of a mapping entry` 直接崩。
