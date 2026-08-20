@@ -727,35 +727,24 @@ function ensureStyles(): void {
       font-family: Georgia, serif;
     }
 
-    /* 图表标题栏与纵坐标 */
+    /* 图表顶部读数条 */
+    .dsh-ph-ua .dsh-ua-readout {
+      display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap;
+      margin-bottom: 10px; font-family: Georgia, 'Songti SC', serif;
+    }
+    .dsh-ph-ua .dsh-ua-readout b {
+      font-size: 19px; color: #eed299; letter-spacing: 0.02em;
+      font-family: ui-monospace, monospace;
+    }
+    .dsh-ph-ua .dsh-ua-readout span { font-size: 12px; color: #9ab0da; }
+
+    /* 热力图标题栏 */
     .dsh-ph-ua .dsh-ua-chart-head {
       display: flex; align-items: baseline; justify-content: space-between; gap: 12px;
       flex-wrap: wrap; margin-bottom: 10px; font-size: 12px; color: #b5c1dd;
       font-family: Georgia, 'Songti SC', serif;
     }
     .dsh-ph-ua .dsh-ua-chart-head b { color: #eed299; }
-    .dsh-ph-ua .dsh-ua-chart-frame { display: flex; gap: 8px; position: relative; }
-    .dsh-ph-ua .dsh-ua-axis {
-      position: relative; width: 74px; flex: none; height: 155px;
-      border-right: 1px solid rgba(225, 207, 170, 0.18);
-    }
-    .dsh-ph-ua .dsh-ua-axis span {
-      position: absolute; right: 6px; transform: translateY(50%);
-      font-size: 10px; color: #9ab0da; white-space: nowrap;
-      font-family: ui-monospace, monospace;
-    }
-    .dsh-ph-ua .dsh-ua-grid {
-      position: absolute; left: 0; right: 0; height: 0;
-      border-top: 1px dashed rgba(225, 207, 170, 0.13); pointer-events: none;
-    }
-    .dsh-ph-ua .dsh-ua-bar.zero { background: rgba(225, 207, 170, 0.18); box-shadow: none; }
-    .dsh-ph-ua .dsh-ua-tip {
-      position: absolute; z-index: 5; pointer-events: none; min-width: 150px; max-width: 240px;
-      padding: 8px 11px; border-radius: 8px; font-size: 11px; line-height: 1.7; color: #fffdf8;
-      background: rgba(5, 12, 34, 0.96); border: 1px solid rgba(238, 210, 153, 0.5);
-      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.5); font-family: Georgia, 'Songti SC', serif;
-    }
-    .dsh-ph-ua .dsh-ua-tip b { color: #eed299; }
 
     /* 热力图图例 */
     .dsh-ph-ua .dsh-ua-legend {
@@ -1074,93 +1063,45 @@ function uaMetricValue(value: number, key: string): string {
   return uaFmt(value)
 }
 
-/** 纵轴刻度：取 1/2/5×10^n 里第一个够用的步长，刻度落在整数上而不是 max/4。 */
-function niceTicks(max: number, count = 4): number[] {
-  if (!(max > 0)) return [0]
-  const rough = max / count
-  const mag = Math.pow(10, Math.floor(Math.log10(rough)))
-  const step = [1, 2, 2.5, 5, 10].map((m) => m * mag).find((v) => v >= rough) ?? mag * 10
-  const ticks: number[] = []
-  for (let v = 0; v <= max + step * 0.001; v += step) ticks.push(v)
-  return ticks
-}
-
 /**
- * 趋势图。之前这里是「没有纵坐标、且写死按调用次数」——柱子高度代表什么完全看不出来。
- * 现在：指标可选、纵轴带刻度、悬浮给出这一列的精确数值与全部分项。
+ * 趋势图。柱子高度按当前选中的口径画，顶部读数条给出具体数值——
+ * 鼠标移到哪根柱子，顶部就显示那一格是多少；移开回到区间峰值。
  */
 function renderUaTrend(body: HTMLElement, rows: any[], metric: string, bucketLabel: string): void {
   body.textContent = ''
   const meta = uaMetricMeta(metric)
-  const data = rows.slice(-120)
+  const data = rows.slice(-80)
   const valueOf = (r: any) => Number(r?.metrics?.[metric] || 0)
-  const max = Math.max(...data.map(valueOf), 0)
-  const ticks = niceTicks(max)
-  const top = ticks[ticks.length - 1] || 1
+  const max = Math.max(1, ...data.map(valueOf))
+  const peak = Math.max(0, ...data.map(valueOf))
 
-  const head = document.createElement('div')
-  head.className = 'dsh-ua-chart-head'
-  head.innerHTML = `<span>纵轴：<b>${esc(meta.label)}</b></span><span class="dsh-ua-muted">每根柱子 = 1 ${esc(bucketLabel)} · 峰值 ${esc(uaMetricValue(max, metric))}</span>`
-  body.appendChild(head)
-
-  const frame = document.createElement('div')
-  frame.className = 'dsh-ua-chart-frame'
-
-  // 纵轴刻度
-  const axis = document.createElement('div')
-  axis.className = 'dsh-ua-axis'
-  for (const t of [...ticks].reverse()) {
-    const lab = document.createElement('span')
-    lab.textContent = uaMetricValue(t, metric)
-    lab.style.bottom = `${(t / top) * 100}%`
-    axis.appendChild(lab)
+  const readout = document.createElement('div')
+  readout.className = 'dsh-ua-readout'
+  const resetReadout = (): void => {
+    readout.innerHTML = `<b>${esc(uaMetricValue(peak, metric))}</b><span>${esc(meta.label)}峰值 · 每根柱子 = 1 ${esc(bucketLabel)}</span>`
   }
-  frame.appendChild(axis)
+  resetReadout()
+  body.appendChild(readout)
 
-  const plot = document.createElement('div')
-  plot.className = 'dsh-ua-chart'
-  // 网格线与刻度一一对应，柱高才有参照
-  for (const t of ticks) {
-    if (t === 0) continue
-    const line = document.createElement('div')
-    line.className = 'dsh-ua-grid'
-    line.style.bottom = `${(t / top) * 100}%`
-    plot.appendChild(line)
-  }
-
-  const tip = document.createElement('div')
-  tip.className = 'dsh-ua-tip'
-  tip.style.display = 'none'
-
-  if (data.length === 0) {
-    plot.innerHTML = '<div class="dsh-ua-muted" style="margin:auto;">该范围内没有数据</div>'
-  }
+  const chart = document.createElement('div')
+  chart.className = 'dsh-ua-chart'
   data.forEach((r) => {
     const v = valueOf(r)
     const label = String(r.date || r.hour || '')
     const bar = document.createElement('div')
-    bar.className = 'dsh-ua-bar' + (v === 0 ? ' zero' : '')
-    bar.style.height = `${v === 0 ? 0.8 : Math.max(1.5, (v / top) * 100)}%`
-    const show = () => {
-      tip.innerHTML = `<b>${esc(label)}</b><br>${esc(meta.label)}：<b>${esc(uaMetricValue(v, metric))}</b><br><span class="dsh-ua-muted">${esc(uaMetricsText(r.metrics))}</span>`
-      tip.style.display = 'block'
-    }
-    bar.addEventListener('mouseenter', show)
-    bar.addEventListener('mousemove', (ev) => {
-      const box = frame.getBoundingClientRect()
-      tip.style.left = `${Math.min(Math.max(ev.clientX - box.left + 12, 6), box.width - 190)}px`
-      tip.style.top = `${Math.max(ev.clientY - box.top - 10, 6)}px`
+    bar.className = 'dsh-ua-bar'
+    bar.style.height = `${Math.max(3, (v / max) * 100)}%`
+    bar.title = `${label} ${uaMetricsText(r.metrics)}`
+    bar.addEventListener('mouseenter', () => {
+      readout.innerHTML = `<b>${esc(uaMetricValue(v, metric))}</b><span>${esc(meta.label)} · ${esc(label)}</span>`
     })
-    bar.addEventListener('mouseleave', () => { tip.style.display = 'none' })
+    bar.addEventListener('mouseleave', resetReadout)
     const i = document.createElement('i')
     i.textContent = label.slice(-5)
     bar.appendChild(i)
-    plot.appendChild(bar)
+    chart.appendChild(bar)
   })
-
-  frame.appendChild(plot)
-  frame.appendChild(tip)
-  body.appendChild(frame)
+  body.appendChild(chart)
 }
 
 /**
@@ -1311,7 +1252,7 @@ function renderUaOverview(host: HTMLElement): void {
   const summaries = document.createElement('div')
   summaries.className = 'dsh-ua-kpis'
   host.appendChild(summaries)
-  const trend = uaPanel('趋势图（纵轴口径可切换）')
+  const trend = uaPanel('趋势图（口径可切换，顶部显示数值）')
   host.appendChild(trend.section)
   const heat = uaPanel('活动热力图（色阶口径可切换，图例见下方）')
   host.appendChild(heat.section)
