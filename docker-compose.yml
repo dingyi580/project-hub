@@ -1,0 +1,15 @@
+services:
+  project-hub:
+    build: .
+    container_name: project-hub
+    restart: unless-stopped
+    # 只绑回环：外部一律走 nginx 反代，不直接暴露
+    ports:
+      - "127.0.0.1:8787:8787"
+    environment:
+      - DATA_DIR=/data
+    env_file:
+      - path: .env
+        required: false
+    volumes:
+      - ./data:/data

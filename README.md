@@ -1,109 +1,107 @@
-# dsh-project-hub
+# project-hub · 皇家项目档案馆（独立服务版）
 
-个人项目管理面板 + 用量分析（DeepSeek Harness / web profile）。
-**一个仓库，两个 host 插件，一个前端入口。**
+个人项目管理面板，部署为独立 Web 服务：项目卷宗（状态/进度/描述）+
+以 **Gitee / GitHub 提交为准绳**的进展编年史。从 dsh 插件面板移植而来，
+档案馆视觉与交互原样保留，仓库层从「本地工作区探测」改为「远端仓库绑定」。
 
-## 仓库结构
-
-```
-dsh-project-hub/              @dsh-external/dsh-project-hub —— 主体，提供唯一的侧栏入口和全部 UI
-├── src/index.ts              host：项目 store / 工具×4 / 归档 daemon / /dsh-project-hub/api
-├── src/client/index.ts       client：皇家档案馆面板 +「典藏计量司」三页（用量分析前端）
-└── usage-analytics/          @dsh-external/dsh-usage-analytics —— host-only，后端完全独立
-    └── src/index.js          host：事件采集 / 聚合 / 定价 / /usage-analytics API
-```
-
-两个包**各自独立注入**（`~/.dsh/super-injector/registry.json` 各一条），
-后端一行没合：项目数据仍在 `$DSH_HOME/project-hub/projects.json`，
-用量数据仍在 `$DSH_HOME/usage-analytics/{events.jsonl,catalog.json}`，
-两套 HTTP API 前缀原样保留。合并的只有前端——
-usage-analytics 不再注册任何 slot，它的三个页面由本包的面板渲染。
-
-## 面板布局
-
-左栏「档案卷宗目录」（全部 / 督办 / 灵感 / 封存 / 桂冠 / 未归档散轶篇章）
-下方一条横杠，接「典藏计量司」一栏：
-
-| 入口 | 内容 | 数据来源 |
-|---|---|---|
-| 📊 总览与下钻 | KPI × 12、趋势图、53 周热力图、日期→工作区/项目→供应商→模型 层级树、供应商/模型汇总 | `/usage-analytics/{overview,hierarchy,timeseries,heatmap}` |
-| 💰 模型定价 | 分项定价维护（输入/输出/缓存读写/推理，每百万 Token） | `/usage-analytics/pricing` |
-| 🗂️ 工作区 / 项目 | 计量司自己的工作区↔项目映射（与 PH-n 卷宗相互独立） | `/usage-analytics/{projects,workspaces}` |
-
-再下面是「↻ 重建」「⭳ CSV」两个动作按钮。
-
-> 计量司三页沿用原 usage-analytics 的深蓝仪表盘配色，**尚未做皇家档案馆化改造**，
-> 皮肤统一是后续工作。样式已收进 `.dsh-ph-ua` 作用域，宽内容（53 列热力图、
-> nowrap 表格）只在自己面板里横向滚动，不会挤压左侧 280px 档案目录。
-
-## 能力
-
-- **项目 CRUD**：想法 💡 / 进行中 🚧 / 暂停 ⏸️ / 已完成 ✅，进度 0-100，描述，绑定工作区
-- **对话内工具**：`project_create` / `project_list` / `project_update` / `project_log`——直接对 agent 说「建个项目 X」「给 PH-1 记一条进展」
-- **Web 面板**：侧栏底部「📁 项目」→ 全屏 overlay（卡片墙 / 状态筛选 / 详情编辑 / 动态时间线 / 未分配箱）
-- **自动归档**：timer 每 30 分钟检查，到期（默认 24h）把各工作区当日会话读出来（`sessionQuery.readSession` 取末尾内容 + `observeSessionTitle` 取真实标题）→ 主模型逐条生成进展摘要 → 按「工作区↔项目」绑定写入项目动态；未绑定的进「📥 未分配」箱，面板里可一键归入
-- **手动触发**：面板「↻ 立即归档」按钮，或 `POST /dsh-project-hub/api/archive`
-
-## 存储
-
-`$DSH_HOME/project-hub/projects.json`（原子写：tmp + rename）。项目 id 形如 `PH-1`。
-
-## HTTP API（前缀 `/dsh-project-hub/api`）
-
-| 方法/路径 | 说明 |
-|---|---|
-| GET `/state` | `{ projects, unassigned, meta }` |
-| GET `/workspaces` | 工作区列表（拍平 id/path/title） |
-| POST `/project` | 新建 `{name, description?, status?, workspaces?}` |
-| POST `/project/update` | 更新 `{id, ...patch}` |
-| POST `/project/log` | 记动态 `{id, text}` |
-| POST `/project/delete` | 删除 `{id}` |
-| POST `/archive` | 立即跑一轮归档 |
-
-## 构建
-
-```sh
-# 主体（host + client 一把出）：tsdown 复用 maid-atelier 的 node_modules（v0.22.14）
-node /Users/madison/Downloads/dsh-deep-whale/maid-atelier/node_modules/tsdown/dist/run.mjs
-
-# 子包 usage-analytics（host-only，纯 cp + node --check）
-bash usage-analytics/scripts/build.sh
-```
-
-`lib/index.mjs` 双入口 hack 已删除。它原本是为了绕开 web 进程对本包
-ESM 入口的解析缓存；仓库经过一次搬移再搬回，缓存已失效，`lib/index.js` 直接生效。
-若哪天注入报 `lib/index.mjs` ENOENT，重启 dsh web 即可，不要再把 `.mjs` 加回来。
-
-## 部署/迭代
-
-两个包各自独立注入，注入器 registry 各一条：
-
-```sh
-dev_inject_plugin dir=/Users/madison/Downloads/dsh-project-hub
-dev_inject_plugin dir=/Users/madison/Downloads/dsh-project-hub/usage-analytics
-```
-
-改完前端要生效：重跑 tsdown → `dev_uninject_plugin match=dsh-project-hub` →
-`rm -f ~/.dsh/profiles/web/node_modules/@dsh-external/dsh-project-hub`（junction 需手动删）→
-重新 inject；或者直接 launchctl 重启 dsh web。
-
-## 已知坑
-
-1. **注入器 junction 删除 bug**：uninject 对 symlink 用 rmdir 报 ENOTDIR，需手动 `rm -f`。
-2. **store 在内存**：外部直接改 `projects.json` 会被运行中的插件覆盖；改完需重载插件。
-3. 归档依赖主模型路由捕获（`llm/stream` 监听）：插件注入后还没发生过任何模型调用时，摘要降级为会话标题。
-4. **计量司缓存不随映射失效**：`usage-analytics/src/index.js` 的 `decoratedCache` 只在 `addEvent` 时失效，
-   在「工作区 / 项目」页改完映射后，已缓存事件的归属不会立即刷新——需重载插件或重启。
-5. **工作区路径改名会留下幽灵行**：用量事件里存的是当时的 `workspacePath`，
-   路径改名后旧事件匹配不上任何注册工作区，会以 basename 作为标题单独成行；
-   `/rebuild` 只重新读取、不清空事件，清不掉这些行。
+- 纯闭源项目：只绑 Gitee 私有仓库
+- 有开源部分的项目：Gitee + GitHub 各绑一个（镜像仓库提交按 hash 去重自动合并）
+- 账号密码登录（scrypt 哈希 + HttpOnly 会话 cookie + 登录限速）
+- 零运行时依赖（纯 Node 内置模块），Docker 里不用 npm install
 
 ## 结构
 
 ```
-src/index.ts               host：store / 工具×4 / 归档 daemon / HTTP API
-src/client/index.ts        client：sidebar.footer.action 按钮 + 全屏 overlay 面板 + 典藏计量司三页
-src/client/index.*.ts      早期皮肤稿（maid-v1 / modern），未参与构建
-tsdown.config.ts           host(esm→lib/index.js) + client(cjs→lib/client.js, ModuleLoader 包装)
-usage-analytics/src/index.js   独立 host：session/event 采集、聚合、定价、/usage-analytics API
+server/                 后端（node:http，无框架）
+├── index.ts            入口：路由 + 静态页 + 定时同步
+├── config.ts           环境变量配置
+├── store.ts            项目 JSON 存储（原子写）+ 仓库标识解析
+├── auth.ts             凭据/会话/登录限速
+├── git-sync.ts         同步引擎（水位线 + hash 去重 + 统计预算）
+└── providers/          gitee.ts / github.ts（API v5 / REST，超时重试）
+web-src/                前端源码（TS，无框架 DOM）
+├── panel.ts            面板本体（自 dsh 插件移植，700 行主题 CSS 原样保留）
+└── main.ts             入口：登录门 + 面板挂载
+web/                    构建产物（index.html + main.js），随服务一起分发
+dist/server.js          构建产物（服务端单文件）
+deploy/                 nginx 站点样例
+data/                   运行数据（projects.json / auth.json / sessions.json）
 ```
+
+## 本地开发
+
+```sh
+npm run build        # 或 node scripts/build.mjs —— 打包 server + web
+npm run typecheck    # tsc --noEmit
+PORT=8787 AUTH_USER=admin AUTH_PASSWORD=xxxx node dist/server.js
+```
+
+构建工具用的是 tsdown；本仓库没有 vendor 依赖，`scripts/build.mjs` 会
+回退到 `~/Downloads/dsh-deep-whale/maid-atelier` 里的 tsdown，或用
+`TSDOWN_RUN=` 指定。想完全自持就 `npm i -D tsdown typescript @types/node`。
+
+## 配置
+
+全部环境变量见 `.env.example`。要点：
+
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `PORT` | 8787 | 监听端口 |
+| `DATA_DIR` | ./data | 数据目录 |
+| `AUTH_USER` / `AUTH_PASSWORD` | admin / 随机 | 仅首次生成凭据时用；密码不设则随机生成打印一次 |
+| `GITEE_TOKEN` / `GITHUB_TOKEN` | 空 | 只读令牌；私有仓库必配，公开仓库不配也能用但限速 |
+| `SYNC_INTERVAL_MIN` | 15 | 自动同步间隔（分钟），0 关闭 |
+| `GIT_LOOKBACK_DAYS` | 30 | 首次绑定仓库的回看天数 |
+| `TRUST_PROXY` | false | nginx 后面置 true（配合 x-real-ip） |
+
+首次登录后请在详情页「🔑 改密」改掉初始密码。
+
+## 服务器部署（Docker + nginx 子域名）
+
+```sh
+# 服务器上
+cp .env.example .env       # 填令牌和初始密码
+docker compose up -d --build
+# 验证
+curl http://127.0.0.1:8787/api/health
+
+# nginx（样例在 deploy/nginx-site.conf.example）
+#  1) DNS 加 A 记录：<子域名> → 服务器 IP
+#  2) 拷站点配置，server_name 换成实际子域名，ln -s 到 sites-enabled
+#  3) nginx -t && systemctl reload nginx
+#  4) sudo certbot --nginx -d <子域名>   # 签 HTTPS 证书
+```
+
+GitHub 从国内服务器访问偶发抖动：provider 已内置超时 + 重试；仍不稳可把
+`GITHUB_API` 指向反代地址。
+
+## HTTP API（前缀 /api）
+
+| 方法/路径 | 鉴权 | 说明 |
+|---|---|---|
+| GET `/health` | ✗ | 探活 + 两个 provider 配置状态 |
+| POST `/auth/login` | ✗ | 登录（限速：连续失败 8 次锁 10 分钟） |
+| POST `/auth/logout` / GET `/auth/me` / POST `/auth/password` | ✓ | 会话管理 |
+| GET `/state` | ✓ | 全部项目 + meta |
+| GET `/providers` | ✓ | Gitee/GitHub 配置状态 |
+| POST `/project` | ✓ | 新建（repos 可传 URL 或 `gitee:owner/repo`） |
+| POST `/project/update` / `/project/delete` / `/project/log` | ✓ | 更新 / 删除 / 手工记动态 |
+| GET `/project/repos?id=` | ✓ | 绑定仓库的远端状态卡 |
+| POST `/project/sync` | ✓ | 同步单项目 `{id, full?}` |
+| POST `/sync` | ✓ | 同步全部 `{full?}`（防重入） |
+
+## 数据
+
+- `data/projects.json`：项目 + 时间线（含提交快照），原子写
+- 同步策略：每项目记 `lastGitSyncAt` 水位线，往前留 24h 重叠窗口 +
+  commit hash 去重，镜像仓库（Gitee↔GitHub）天然合并、重复同步不灌水
+- 文件统计（+x/-y）按预算抓取（`SYNC_DETAIL_MAX`，默认 60）：只有最新
+  N 条有明细，更早的只有标题
+
+## 已知边界
+
+1. 面板用毛玻璃（backdrop-filter）：真实浏览器正常；个别无 GPU 的
+   软渲染环境整帧丢（测试截图工具就黑屏），不影响实际使用
+2. store 在内存：直接改 `projects.json` 会被运行中的服务覆盖，改完要重启
+3. GitHub 匿名限速 60 次/小时——多仓库 + 短间隔同步必须配令牌
+4. 首版为单用户（一个账号）；面板里改密即改全站凭据

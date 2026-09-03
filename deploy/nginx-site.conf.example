@@ -1,0 +1,20 @@
+# project-hub 的 nginx 站点样例（子域名 + HTTPS）
+# 1) DNS 加一条 A 记录：<子域名> → 服务器公网 IP
+# 2) 拷贝到 /etc/nginx/sites-available/<子域名> 并把 server_name 换成实际子域名
+# 3) ln -s 到 sites-enabled，nginx -t 通过后 reload
+# 4) sudo certbot --nginx -d <子域名>  # 自动签证书并改写成 443
+server {
+    server_name hub.oaayeah.cloud;   # ← 换成实际子域名
+
+    location / {
+        proxy_pass http://127.0.0.1:8787;
+        proxy_http_version 1.1;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 120s;   # 全量同步可能要跑一会儿
+    }
+
+    listen 80;
+}

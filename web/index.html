@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>皇家项目档案馆</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+  <style>
+    html, body { margin: 0; height: 100%; background: #070d20; }
+    #boot {
+      position: fixed; inset: 0; display: flex; flex-direction: column; gap: 14px;
+      align-items: center; justify-content: center; color: #eed299;
+      font-family: Georgia, 'Times New Roman', 'Songti SC', serif;
+      font-size: 15px; letter-spacing: 0.12em;
+    }
+    #boot .crest { font-size: 44px; animation: pulse 2.2s ease-in-out infinite; }
+    @keyframes pulse { 0%, 100% { opacity: 0.55; } 50% { opacity: 1; } }
+  </style>
+</head>
+<body>
+  <div id="boot"><div class="crest">⚜️</div><div>正在展开皇家档案馆卷轴…</div></div>
+  <script src="/main.js" defer></script>
+</body>
+</html>

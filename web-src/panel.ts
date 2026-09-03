@@ -1,29 +1,24 @@
 /**
- * @dsh-external/dsh-project-hub — client 面板（sidebar.footer.action slot）。
- * 🌊 金鱼娘·皇家档案馆 (Royal Archival Portfolio Edition):
- *  - 融入深海女仆工坊原生古典艺术饰条与皇室纹章（Gold Crest / Archival Ribbon）
- *  - 欧式羊皮纸与古籍卷宗卡片布局，打破标准 CRUD 工具感
- *  - 维多利亚古典花体排版（Cinzel / Bodoni / Georgia / 仿宋）
- *  - 沉金火漆印章状态系统（Wax Seals）与流金沙漏时间线
- *  - 左右分栏“项目陈列室 (Cabinet of Curiosities)”画廊沉浸感
+ * project-hub 面板（独立网页版）。
+ * 自 dsh 插件面板移植：保留皇家档案馆视觉与交互骨架，仓库层从
+ * 「本地工作区探测」改为「远端 Gitee / GitHub 绑定」——纯闭源项目只绑
+ * Gitee 私有仓库，开源项目 Gitee + GitHub 双绑，镜像提交按 hash 去重合并。
  */
-import * as React from 'react'
-import type { SlotsService } from '@deepseek-ai/dsh-client-ui-slots'
 
-type ClientContext = {
-  slots: SlotsService
+type ProjectStatus = 'idea' | 'active' | 'paused' | 'done'
+type ProviderKind = 'gitee' | 'github'
+
+interface RepoRef {
+  provider: ProviderKind
+  owner: string
+  repo: string
 }
-
-export const inject = ['slots']
-
-const API = '/dsh-project-hub/api'
-
-// 引入金鱼娘主题同源的精致纹章与蕾丝 Base64
-const ROYAL_CREST = 'data:image/webp;base64,UklGRpYqAABXRUJQVlA4WAoAAAAQAAAACwEAeAAAQUxQSGgKAAABwEZb27FJkq77ft6MjFRURhbS2Sjbtm3b7J4p27Zt27aRKtvtziw79d7Pff0Ifd/zPm/Uv5mImAA0XAAMWmjDPQ474YT/2WXbRUYOQKdFUEHvWLQIio6tM7f/ecOtdj1w/4M3GD0ACEhfgfVu+3gKu7TvPnzusm0WaEXHEFR6OaJB0bFt5GpHXfbu37/8gZ1///7tS0AlNcHQe9nRY4zRnZ1O++yFozafpwCAEKS3oqEIANAy946nPPreg=='
 
 interface CommitInfo {
   hash: string
   short: string
+  provider: ProviderKind
+  owner: string
   repo: string
   repoName: string
   branch?: string
@@ -35,61 +30,55 @@ interface CommitInfo {
   insertions: number
   deletions: number
   fileList?: string[]
+  url?: string
 }
 
 interface ProgressEntry {
   id: string
   at: string
-  kind: 'manual' | 'auto-archive' | 'git-commit'
-  source?: string
-  sessionId?: string
+  kind: 'manual' | 'git-commit'
   text: string
   commit?: CommitInfo
-}
-
-interface RepoStatus {
-  path: string
-  name: string
-  branch: string
-  dirty: number
-  ahead: number
-  behind: number
-  lastCommitAt: string | null
-  lastSubject: string
 }
 
 interface Project {
   id: string
   name: string
   description: string
-  status: 'idea' | 'active' | 'paused' | 'done'
+  status: ProjectStatus
   progress: number
-  workspaces: string[]
-  repos?: string[]
+  repos: RepoRef[]
   lastGitSyncAt?: string | null
   createdAt: string
   updatedAt: string
   log: ProgressEntry[]
 }
 
-interface Unassigned {
-  sessionId: string
-  title: string
-  workspace?: string
-  at: string
+interface RepoSummary {
+  provider: ProviderKind
+  fullName: string
+  ok: boolean
+  defaultBranch?: string
+  description?: string
+  isPrivate?: boolean
+  htmlUrl?: string
+  pushedAt?: string | null
+  lastCommitAt?: string | null
+  lastSubject?: string
+  error?: string
 }
+
+interface ProvidersInfo {
+  providers: Record<string, { label: string; configured: boolean }>
+}
+
+const API = '/api'
 
 /** 插值进 innerHTML 前必须过一遍——提交信息里出现 < & " 会把结构拼碎。 */
 function esc(v: unknown): string {
   return String(v ?? '').replace(/[&<>"']/g, (c) => (
     { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c] as string
   ))
-}
-
-interface Workspace {
-  id: string
-  path: string
-  title: string
 }
 
 const STATUS_CONFIG: Record<string, { label: string; seal: string; title: string; color: string; bg: string; border: string }> = {
@@ -111,10 +100,26 @@ const STATUS_CONFIG: Record<string, { label: string; seal: string; title: string
   },
 }
 
+const PROVIDER_META: Record<string, { label: string; color: string; bg: string }> = {
+  gitee: { label: 'Gitee', color: '#8fd3ff', bg: 'rgba(80, 160, 220, 0.16)' },
+  github: { label: 'GitHub', color: '#d6dde8', bg: 'rgba(200, 210, 225, 0.12)' },
+}
+
+function providerBadge(provider: string): string {
+  const m = PROVIDER_META[provider]
+  if (!m) return ''
+  return `<span style="display:inline-block;padding:1px 7px;border-radius:99px;font-size:10px;font-weight:700;letter-spacing:.04em;color:${m.color};background:${m.bg};border:1px solid ${m.color}33;vertical-align:1px;">${m.label}</span>`
+}
+
 async function api(path: string, body?: unknown): Promise<any> {
   const res = await fetch(API + path, body === undefined
     ? { method: 'GET' }
     : { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })
+  if (res.status === 401) {
+    // 会话过期：整页回登录门，避免面板里到处弹错
+    location.reload()
+    throw new Error('登录已过期，正在返回登录')
+  }
   const data = await res.json().catch(() => ({}))
   if (!data.ok) throw new Error(data.error || '请求失败')
   return data
@@ -133,7 +138,7 @@ function timeAgo(iso: string): string {
   return iso.slice(0, 10)
 }
 
-function ensureStyles(): void {
+export function ensureStyles(): void {
   const ID = 'dsh-project-hub-royal-archive-styles'
   if (document.getElementById(ID)) return
   const s = document.createElement('style')
@@ -857,853 +862,19 @@ function showToast(msg: string, icon = '⚜️'): void {
   }, 2200)
 }
 
-export function apply(ctx: ClientContext): void {
-  ensureStyles()
+// ═══ 面板主体 ═══
 
-  function ProjectHubButton(): React.ReactElement {
-    const [open, setOpen] = React.useState(false)
-
-    React.useEffect(() => {
-      if (!open) return
-      ensureStyles()
-      const overlay = buildOverlay(() => setOpen(false))
-      document.body.appendChild(overlay)
-      requestAnimationFrame(() => overlay.classList.add('open'))
-
-      const handleKey = (e: KeyboardEvent) => {
-        if (e.key === 'Escape') setOpen(false)
-      }
-      window.addEventListener('keydown', handleKey)
-      return () => {
-        window.removeEventListener('keydown', handleKey)
-        overlay.classList.remove('open')
-        setTimeout(() => overlay.remove(), 200)
-      }
-    }, [open])
-
-    return React.createElement('button', {
-      style: {
-        display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '6px',
-        padding: '6px 12px', border: '1px solid rgba(225, 207, 170, 0.45)', borderRadius: '6px',
-        background: 'rgba(28, 44, 84, 0.85)', color: '#f8f6f0', cursor: 'pointer',
-        fontSize: '12px', fontWeight: 600, width: '100%',
-        fontFamily: "Georgia, 'Times New Roman', 'Songti SC', serif",
-        boxShadow: '0 2px 6px rgba(0, 0, 0, 0.3), inset 0 1px 0 rgba(255, 255, 255, 0.12)',
-        transition: 'all 0.2s ease',
-      } as React.CSSProperties,
-      title: '打开皇家档案馆·项目管理',
-      onClick: () => setOpen(true),
-    }, '⚜️ 项目管理')
-  }
-
-  ctx.effect(() => ctx.slots.inject('sidebar.footer.action', () =>
-    ctx.slots.register({
-      name: 'sidebar.footer.action',
-      id: '@dsh-external/dsh-project-hub-panel',
-      label: () => '项目管理',
-    }, ProjectHubButton),
-  ), '@dsh-external/dsh-project-hub: panel')
-}
-
-// ═══════════════════════════════════════════════════════════════════
-// 典藏计量司 — 用量分析页面
-//
-// host 仍是独立的 @dsh-external/dsh-usage-analytics（/usage-analytics API），
-// 这里只把它原来的三块前端（总览下钻 / 模型定价 / 工作区项目）搬进档案馆面板，
-// 视觉沿用原插件的深蓝仪表盘，未做皇家档案馆化改造。
-// ═══════════════════════════════════════════════════════════════════
-
-const UA_API = '/usage-analytics'
-
-async function uaApi(path: string, init?: RequestInit): Promise<any> {
-  const res = await fetch(UA_API + path, {
-    ...init,
-    headers: { 'content-type': 'application/json', ...(init?.headers || {}) },
-  })
-  const payload = await res.json().catch(() => ({}))
-  if (!res.ok || payload?.ok === false) throw new Error(payload?.error?.message || '计量司接口请求失败')
-  return payload.data
-}
-
-const uaFmt = (v: unknown, digits = 0): string =>
-  Number(v || 0).toLocaleString(undefined, { maximumFractionDigits: digits })
-const uaMoney = (v: unknown, currency = 'USD'): string => `${currency} ${Number(v || 0).toFixed(4)}`
-const uaMetricsText = (m: any): string =>
-  `调用 ${uaFmt(m?.calls)} · Token ${uaFmt(m?.totalTokens)} · 成本 ${uaMoney(m?.cost)}`
-
-function uaBtn(label: string): HTMLButtonElement {
-  const b = document.createElement('button')
-  b.className = 'dsh-ua-btn'
-  b.textContent = label
-  return b
-}
-
-function uaPanel(title: string): { section: HTMLElement; body: HTMLElement } {
-  const section = document.createElement('section')
-  section.className = 'dsh-ua-panel'
-  const h = document.createElement('h3')
-  h.textContent = title
-  section.appendChild(h)
-  const body = document.createElement('div')
-  body.className = 'dsh-ua-panel-body'
-  section.appendChild(body)
-  return { section, body }
-}
-
-function uaField(label: string, control: HTMLElement, full = false): HTMLElement {
-  const f = document.createElement('div')
-  f.className = 'dsh-ua-field' + (full ? ' full' : '')
-  const l = document.createElement('label')
-  l.textContent = label
-  f.append(l, control)
-  return f
-}
-
-function renderUaKpis(el: HTMLElement, m: any): void {
-  el.textContent = ''
-  const rows: Array<[string, string]> = [
-    ['调用次数', uaFmt(m.calls)],
-    ['总 Token', uaFmt(m.totalTokens)],
-    ['输入', uaFmt(m.inputTokens)],
-    ['输出', uaFmt(m.outputTokens)],
-    ['缓存读取', uaFmt(m.cacheReadTokens)],
-    ['缓存写入', uaFmt(m.cacheWriteTokens)],
-    ['推理', uaFmt(m.reasoningTokens)],
-    ['估算费用', uaMoney(m.cost)],
-    ['错误率', (Number(m.errorRate || 0) * 100).toFixed(2) + '%'],
-    ['平均速度', m.avgTokensPerSec == null ? '—' : uaFmt(m.avgTokensPerSec, 2) + ' t/s'],
-    ['峰值上下文', uaFmt(m.contextPeakTokens)],
-    ['平均 TTFT', m.avgTtftMs == null ? '—' : uaFmt(m.avgTtftMs) + ' ms'],
-  ]
-  for (const [label, value] of rows) {
-    const c = document.createElement('div')
-    c.className = 'dsh-ua-card'
-    const b = document.createElement('b')
-    b.textContent = value
-    const sp = document.createElement('span')
-    sp.textContent = label
-    c.append(b, sp)
-    el.appendChild(c)
-  }
-}
-
-function renderUaSummaries(el: HTMLElement, workspaceRows: any[], vendorRows: any[], workspaceModelRows: any[]): void {
-  el.textContent = ''
-  const sets: Array<[string, any[], string]> = [
-    ['工作区总览', workspaceRows || [], 'workspace'],
-    ['供应商总览', vendorRows || [], 'vendor'],
-  ]
-  for (const [title, rows, key] of sets) {
-    const box = document.createElement('div')
-    box.className = 'dsh-ua-card'
-    const heading = document.createElement('span')
-    heading.textContent = title
-    box.appendChild(heading)
-    for (const row of rows.slice(0, 4)) {
-      const line = document.createElement('div')
-      line.style.cssText = 'margin-top:5px;display:flex;justify-content:space-between;gap:8px'
-      const label = document.createElement('span')
-      label.textContent = row[key] || '—'
-      const value = document.createElement('b')
-      value.style.fontSize = '12px'
-      value.textContent = `${uaFmt(row.metrics.totalTokens)} · ${uaMoney(row.metrics.cost)}`
-      line.append(label, value)
-      box.appendChild(line)
-    }
-    el.appendChild(box)
-  }
-  const modelBox = document.createElement('div')
-  modelBox.className = 'dsh-ua-card'
-  const modelTitle = document.createElement('span')
-  modelTitle.textContent = '工作区内模型占比'
-  modelBox.appendChild(modelTitle)
-  const byWorkspace = new Map<string, any[]>()
-  for (const row of workspaceModelRows || []) {
-    const key = row.workspace || '—'
-    if (!byWorkspace.has(key)) byWorkspace.set(key, [])
-    byWorkspace.get(key)!.push(row)
-  }
-  for (const [workspace, rows] of byWorkspace) {
-    const total = rows.reduce((n, row) => n + Number(row.metrics.totalTokens || 0), 0)
-    const line = document.createElement('div')
-    line.style.marginTop = '5px'
-    line.textContent = workspace + ': '
-    rows.slice(0, 4).forEach((row, i) => {
-      if (i) line.append(' · ')
-      const span = document.createElement('span')
-      const pct = total ? (Number(row.metrics.totalTokens || 0) / total) * 100 : 0
-      span.textContent = `${row.model} ${pct.toFixed(1)}%`
-      line.appendChild(span)
-    })
-    modelBox.appendChild(line)
-  }
-  el.appendChild(modelBox)
-}
-
-/** 图表可选指标——趋势图和热力图共用同一套口径。 */
-const UA_METRICS: Array<{ key: string; label: string; kind: 'count' | 'money' | 'rate' }> = [
-  { key: 'calls', label: '调用次数', kind: 'count' },
-  { key: 'totalTokens', label: '总 Token', kind: 'count' },
-  { key: 'inputTokens', label: '输入 Token', kind: 'count' },
-  { key: 'outputTokens', label: '输出 Token', kind: 'count' },
-  { key: 'cost', label: '成本', kind: 'money' },
-  { key: 'errors', label: '错误数', kind: 'count' },
-  { key: 'errorRate', label: '错误率', kind: 'rate' },
-]
-
-function uaMetricMeta(key: string) {
-  return UA_METRICS.find((m) => m.key === key) ?? UA_METRICS[0]
-}
-
-/** 按指标口径格式化——成本要带币种，错误率要带百分号，别混着显示。 */
-function uaMetricValue(value: number, key: string): string {
-  const meta = uaMetricMeta(key)
-  if (meta.kind === 'money') return uaMoney(value)
-  if (meta.kind === 'rate') return (value * 100).toFixed(2) + '%'
-  return uaFmt(value)
-}
-
-/**
- * 趋势图。柱子高度按当前选中的口径画，顶部读数条给出具体数值——
- * 鼠标移到哪根柱子，顶部就显示那一格是多少；移开回到区间峰值。
- */
-function renderUaTrend(body: HTMLElement, rows: any[], metric: string, bucketLabel: string): void {
-  body.textContent = ''
-  const meta = uaMetricMeta(metric)
-  const data = rows.slice(-80)
-  const valueOf = (r: any) => Number(r?.metrics?.[metric] || 0)
-  const max = Math.max(1, ...data.map(valueOf))
-  const peak = Math.max(0, ...data.map(valueOf))
-
-  const readout = document.createElement('div')
-  readout.className = 'dsh-ua-readout'
-  const resetReadout = (): void => {
-    readout.innerHTML = `<b>${esc(uaMetricValue(peak, metric))}</b><span>${esc(meta.label)}峰值 · 每根柱子 = 1 ${esc(bucketLabel)}</span>`
-  }
-  resetReadout()
-  body.appendChild(readout)
-
-  const chart = document.createElement('div')
-  chart.className = 'dsh-ua-chart'
-  data.forEach((r) => {
-    const v = valueOf(r)
-    const label = String(r.date || r.hour || '')
-    const bar = document.createElement('div')
-    bar.className = 'dsh-ua-bar'
-    bar.style.height = `${Math.max(3, (v / max) * 100)}%`
-    bar.title = `${label} ${uaMetricsText(r.metrics)}`
-    bar.addEventListener('mouseenter', () => {
-      readout.innerHTML = `<b>${esc(uaMetricValue(v, metric))}</b><span>${esc(meta.label)} · ${esc(label)}</span>`
-    })
-    bar.addEventListener('mouseleave', resetReadout)
-    const i = document.createElement('i')
-    i.textContent = label.slice(-5)
-    bar.appendChild(i)
-    chart.appendChild(bar)
-  })
-  body.appendChild(chart)
-}
-
-/**
- * 热力图。之前的分档写死成 <2/<5/<10——换成 Token 或成本口径后完全失真，
- * 而且没有图例，金色绿色各代表什么全靠猜。现在按当期非零值的分位数分档，
- * 并把每档的真实数值区间写进图例。
- */
-function renderUaHeat(body: HTMLElement, days: any[], metric: string): void {
-  body.textContent = ''
-  const meta = uaMetricMeta(metric)
-  const map = new Map(days.map((d) => [d.date, d]))
-  const positives = days.map((d) => Number(d.value || 0)).filter((v) => v > 0).sort((a, b) => a - b)
-  // 分位数分档：q(25/50/75/100)，数据稀疏时自动退化为更少的档位
-  const quantile = (p: number) => positives.length ? positives[Math.min(positives.length - 1, Math.floor(p * positives.length))] : 0
-  const cuts = [quantile(0.25), quantile(0.5), quantile(0.75)]
-  const levelOf = (v: number): number => {
-    if (v <= 0) return 0
-    if (v <= cuts[0]) return 1
-    if (v <= cuts[1]) return 2
-    if (v <= cuts[2]) return 3
-    return 4
-  }
-
-  const head = document.createElement('div')
-  head.className = 'dsh-ua-chart-head'
-  head.innerHTML = `<span>色阶口径：<b>${esc(meta.label)}</b></span><span class="dsh-ua-muted">近一年，每格 1 天</span>`
-  body.appendChild(head)
-
-  const grid = document.createElement('div')
-  grid.className = 'dsh-ua-heat'
-  for (let i = 370; i >= 0; i--) {
-    const date = new Date(Date.now() - i * 86400000).toISOString().slice(0, 10)
-    const row = map.get(date)
-    const value = Number(row?.value || 0)
-    const cell = document.createElement('div')
-    cell.className = 'dsh-ua-cell'
-    cell.dataset.v = String(levelOf(value))
-    cell.title = value > 0
-      ? `${date}\n${meta.label}：${uaMetricValue(value, metric)}\n${uaMetricsText(row?.metrics ?? {})}`
-      : `${date}\n无记录`
-    grid.appendChild(cell)
-  }
-  body.appendChild(grid)
-
-  // 图例：把每一档对应的真实区间写出来
-  const legend = document.createElement('div')
-  legend.className = 'dsh-ua-legend'
-  // 数据稀疏时相邻分位会撞在同一个值上，重复档位没有信息量——按阈值去重后再画
-  const bounds: Array<[number, string]> = [[0, '无记录']]
-  let prev = 0
-  cuts.forEach((cut, i) => {
-    if (cut <= prev) return
-    bounds.push([i + 1, `≤ ${uaMetricValue(cut, metric)}`])
-    prev = cut
-  })
-  bounds.push([4, positives.length ? `> ${uaMetricValue(prev, metric)}（最高档）` : '无数据'])
-  legend.innerHTML = `<span class="dsh-ua-muted">少</span>` + bounds.map(([lv, label]) =>
-    `<span class="dsh-ua-legend-item"><i class="dsh-ua-cell" data-v="${lv}"></i>${esc(label)}</span>`
-  ).join('') + `<span class="dsh-ua-muted">多</span>`
-  body.appendChild(legend)
-}
-
-function uaTreeNode(node: any, depth: number): HTMLElement {
-  const row = document.createElement('div')
-  row.className = 'dsh-ua-node'
-  row.style.marginLeft = `${Math.min(depth, 5) * 12}px`
-  const strong = document.createElement('strong')
-  strong.textContent = `${node.children?.length ? '▸ ' : '• '}${node.label}`
-  const small = document.createElement('small')
-  small.textContent = uaMetricsText(node.metrics || {})
-  row.append(strong, small)
-  let children: HTMLElement | null = null
-  strong.onclick = () => {
-    if (!node.children?.length) return
-    if (children) {
-      children.remove()
-      children = null
-      strong.textContent = '▸ ' + node.label
-    } else {
-      children = document.createElement('div')
-      children.className = 'dsh-ua-tree'
-      node.children.forEach((c: any) => children!.appendChild(uaTreeNode(c, depth + 1)))
-      row.appendChild(children)
-      strong.textContent = '▾ ' + node.label
-    }
-  }
-  return row
-}
-
-function renderUaTree(body: HTMLElement, nodes: any[]): void {
-  body.textContent = ''
-  if (!nodes?.length) {
-    body.textContent = '暂无数据'
-    return
-  }
-  for (const node of nodes) body.appendChild(uaTreeNode(node, 0))
-}
-
-function renderUaTable(body: HTMLElement, rows: any[]): void {
-  body.textContent = ''
-  const table = document.createElement('table')
-  table.className = 'dsh-ua-table'
-  const headers = ['供应商', '模型', '调用', 'Token', '输入', '输出', '缓存', '推理', '成本']
-  const tr = document.createElement('tr')
-  headers.forEach((h) => {
-    const th = document.createElement('th')
-    th.textContent = h
-    tr.appendChild(th)
-  })
-  table.appendChild(document.createElement('thead')).appendChild(tr)
-  const tb = document.createElement('tbody')
-  ;(rows || []).forEach((r) => {
-    const row = document.createElement('tr')
-    ;[r.vendor || '—', r.model || '—', uaFmt(r.metrics.calls), uaFmt(r.metrics.totalTokens),
-      uaFmt(r.metrics.inputTokens), uaFmt(r.metrics.outputTokens), uaFmt(r.metrics.cacheReadTokens),
-      uaFmt(r.metrics.reasoningTokens), uaMoney(r.metrics.cost)].forEach((v) => {
-      const td = document.createElement('td')
-      td.textContent = String(v)
-      row.appendChild(td)
-    })
-    tb.appendChild(row)
-  })
-  table.appendChild(tb)
-  body.appendChild(table)
-}
-
-function renderUaOverview(host: HTMLElement): void {
-  host.textContent = ''
-  const toolbar = document.createElement('div')
-  toolbar.className = 'dsh-ua-toolbar'
-  const range = document.createElement('select')
-  ;([['7', '7 天'], ['30', '30 天'], ['90', '90 天'], ['365', '1 年']] as Array<[string, string]>)
-    .forEach(([v, l]) => range.appendChild(new Option(l, v)))
-  const bucket = document.createElement('select')
-  bucket.append(new Option('按天', 'day'), new Option('按小时', 'hour'))
-  const trendMetric = document.createElement('select')
-  UA_METRICS.forEach((m) => trendMetric.appendChild(new Option(m.label, m.key)))
-  const heatMetric = document.createElement('select')
-  UA_METRICS.filter((m) => m.kind !== 'rate').forEach((m) => heatMetric.appendChild(new Option(m.label, m.key)))
-  const status = document.createElement('span')
-  status.className = 'dsh-ua-muted'
-  toolbar.append('范围 ', range, ' 趋势粒度 ', bucket, ' 趋势口径 ', trendMetric, ' 热力口径 ', heatMetric, status)
-  host.appendChild(toolbar)
-
-  const kpis = document.createElement('div')
-  kpis.className = 'dsh-ua-kpis'
-  host.appendChild(kpis)
-  const summaries = document.createElement('div')
-  summaries.className = 'dsh-ua-kpis'
-  host.appendChild(summaries)
-  const trend = uaPanel('趋势图（口径可切换，顶部显示数值）')
-  host.appendChild(trend.section)
-  const heat = uaPanel('活动热力图（色阶口径可切换，图例见下方）')
-  host.appendChild(heat.section)
-  const tree = uaPanel('层级总览：日期 → 工作区/项目 → 供应商 → 模型')
-  host.appendChild(tree.section)
-  const table = uaPanel('供应商 / 模型汇总')
-  host.appendChild(table.section)
-
-  // 连点筛选器会并发发请求，回来的顺序不保证；用序号丢弃过期响应，
-  // 并把口径在发请求那一刻就固定下来——否则会出现「拿的是调用次数、标的是成本」。
-  let uaSeq = 0
-  async function refreshUa(): Promise<void> {
-    const seq = ++uaSeq
-    status.textContent = '加载中…'
-    const end = new Date()
-    const start = new Date(Date.now() - Number(range.value) * 86400000)
-    const q = `?from=${start.toISOString().slice(0, 10)}&to=${end.toISOString().slice(0, 10)}`
-    const askedTrend = trendMetric.value
-    const askedHeat = heatMetric.value
-    const askedBucket = bucket.value
-    try {
-      const [o, h, t, hm] = await Promise.all([
-        uaApi('/overview' + q + '&groupBy=vendor,model'),
-        uaApi('/hierarchy' + q),
-        uaApi('/timeseries' + q + '&bucket=' + askedBucket),
-        uaApi('/heatmap' + q + '&metric=' + askedHeat),
-      ])
-      if (seq !== uaSeq) return // 已有更新的请求在路上，这份结果作废
-      renderUaKpis(kpis, o.totals)
-      renderUaSummaries(summaries, o.workspaceTotals, o.vendorTotals, o.workspaceModelTotals)
-      renderUaTrend(trend.body, t.rows, askedTrend, askedBucket === 'hour' ? '小时' : '天')
-      renderUaHeat(heat.body, hm.days, askedHeat)
-      renderUaTree(tree.body, h.tree)
-      renderUaTable(table.body, o.rows)
-      status.textContent = ''
-    } catch (e: any) {
-      if (seq !== uaSeq) return
-      status.textContent = e?.message || String(e)
-    }
-  }
-  range.onchange = refreshUa
-  bucket.onchange = refreshUa
-  trendMetric.onchange = refreshUa
-  heatMetric.onchange = refreshUa
-  void refreshUa()
-}
-
-interface CatalogModel { id: string; calls: number; configured: boolean; lastSeen: string | null }
-interface CatalogVendor {
-  id: string; displayName: string; baseURL: string; host: string; api: string; apiKeyEnv: string
-  configured: boolean; inferred: boolean; calls: number; models: CatalogModel[]
-}
-
-/** 供应商在下拉里怎么显示——名字后面必须挂出处，否则「供应商 A」根本认不出是哪家。 */
-function vendorOptionLabel(v: CatalogVendor): string {
-  const where = v.host ? `${v.host}${v.inferred ? ' 推测' : ''}` : (v.configured ? '未配置 baseURL' : '设置中已无此供应商')
-  return `${v.displayName}（${where}）· ${v.calls} 次调用`
-}
-
-const PRICE_FIELDS: Array<[string, string, string]> = [
-  ['inputPer1M', '输入价格', '每百万输入 Token'],
-  ['outputPer1M', '输出价格', '每百万输出 Token'],
-  ['cacheReadPer1M', '缓存读取价格', '每百万缓存读 Token'],
-  ['cacheWritePer1M', '缓存写入价格', '每百万缓存写 Token'],
-  ['reasoningPer1M', '推理价格', '每百万推理 Token'],
-]
-
-/** 一条定价的时效摘要，表格里一眼能看出「这价什么时候算数」。 */
-function validityText(p: any): string {
-  const from = String(p.effectiveFrom || '').trim()
-  const to = String(p.effectiveTo || '').trim()
-  const windows: Array<{ from: string; to: string }> = Array.isArray(p.windows) ? p.windows : []
-  const span = from && to ? `${from} → ${to}` : from ? `${from} 起` : to ? `截至 ${to}` : '长期有效'
-  const win = windows.length ? ' · 每日 ' + windows.map((w) => `${w.from}-${w.to}`).join('、') : ' · 全天'
-  return span + win
-}
-
-async function renderUaPricing(host: HTMLElement): Promise<void> {
-  host.textContent = ''
-
-  let vendors: CatalogVendor[] = []
-  let list: any[] = []
-  try {
-    const [cat, pricing] = await Promise.all([uaApi('/catalog'), uaApi('/pricing')])
-    vendors = cat.vendors ?? []
-    list = pricing ?? []
-  } catch (e: any) {
-    host.innerHTML = `<div class="dsh-ua-muted">读取定价与供应商目录失败：${esc(e?.message || String(e))}</div>`
-    return
-  }
-
-  // 编辑中的条目；null = 新建
-  let editing: any = null
-
-  const box = uaPanel('模型 / 供应商分项定价（每百万 Token）')
-  host.appendChild(box.section)
-  const listBox = uaPanel(`现有定价表（${list.length} 条）`)
-  host.appendChild(listBox.section)
-
-  function buildForm(): void {
-    box.body.textContent = ''
-    const values: Record<string, any> = {
-      vendor: editing?.vendor ?? (vendors[0]?.id ?? ''),
-      model: editing?.model ?? '*',
-      matchType: editing?.matchType ?? 'exact',
-      label: editing?.label ?? '',
-      effectiveFrom: editing?.effectiveFrom ?? '',
-      effectiveTo: editing?.effectiveTo ?? '',
-      inputPer1M: editing?.inputPer1M ?? '',
-      outputPer1M: editing?.outputPer1M ?? '',
-      cacheReadPer1M: editing?.cacheReadPer1M ?? '',
-      cacheWritePer1M: editing?.cacheWritePer1M ?? '',
-      reasoningPer1M: editing?.reasoningPer1M ?? '',
-    }
-    let windows: Array<{ from: string; to: string }> = Array.isArray(editing?.windows) ? editing.windows.map((w: any) => ({ ...w })) : []
-
-    const banner = document.createElement('div')
-    banner.className = 'dsh-ua-editing'
-    banner.innerHTML = editing
-      ? `正在修改：<b>${esc(editing.vendor)} / ${esc(editing.model)}</b>${editing.label ? `（${esc(editing.label)}）` : ''} — 保存后原地更新，不会新增一条`
-      : '新增一条定价。同一个模型可以建多条：分日期段、分每日峰谷时段，取用时按调用发生的时刻自动选价。'
-    box.body.appendChild(banner)
-
-    const form = document.createElement('div')
-    form.className = 'dsh-ua-form'
-
-    // ── 供应商：下拉，标签里带出处 URL ──
-    const vendorSel = document.createElement('select')
-    if (vendors.length === 0) vendorSel.appendChild(new Option('（尚无供应商记录）', ''))
-    vendors.forEach((v) => vendorSel.appendChild(new Option(vendorOptionLabel(v), v.id)))
-    if (values.vendor && !vendors.some((v) => v.id === values.vendor)) {
-      vendorSel.appendChild(new Option(`${values.vendor}（历史条目）`, values.vendor))
-    }
-    vendorSel.value = values.vendor
-    const vendorHint = document.createElement('div')
-    vendorHint.className = 'dsh-ua-hint'
-
-    // ── 模型：跟随供应商联动 ──
-    const modelSel = document.createElement('select')
-    const modelHint = document.createElement('div')
-    modelHint.className = 'dsh-ua-hint'
-    const syncModels = (): void => {
-      const v = vendors.find((x) => x.id === vendorSel.value)
-      modelSel.textContent = ''
-      modelSel.appendChild(new Option('* 该供应商全部模型（兜底价）', '*'))
-      ;(v?.models ?? []).forEach((m) => {
-        const tag = m.calls > 0 ? `${m.calls} 次` : '仅配置中'
-        modelSel.appendChild(new Option(`${m.id}（${tag}）`, m.id))
-      })
-      if (values.model && values.model !== '*' && !(v?.models ?? []).some((m) => m.id === values.model)) {
-        modelSel.appendChild(new Option(`${values.model}（历史条目）`, values.model))
-      }
-      modelSel.value = values.model || '*'
-      vendorHint.textContent = v
-        ? (v.baseURL ? `接口地址：${v.baseURL}${v.inferred ? '（按供应商名推测，settings.yaml 里没写 baseURL）' : ''}` : '这个供应商在 settings.yaml 里没有 baseURL')
-          + (v.apiKeyEnv ? ` · 密钥变量 ${v.apiKeyEnv}` : '')
-        : '该供应商已不在当前设置中，仅存在于历史事件里'
-      modelHint.textContent = `${v?.models.length ?? 0} 个模型可选（含配置中未调用过的）；选 * 表示该供应商未单独定价的模型都走这个价`
-    }
-    vendorSel.onchange = () => { values.vendor = vendorSel.value; values.model = '*'; syncModels() }
-    modelSel.onchange = () => { values.model = modelSel.value }
-
-    const matchSel = document.createElement('select')
-    matchSel.append(new Option('精确匹配这个模型名', 'exact'), new Option('按前缀匹配（同系列都算）', 'prefix'))
-    matchSel.value = values.matchType
-    matchSel.onchange = () => { values.matchType = matchSel.value }
-
-    const labelInput = document.createElement('input')
-    labelInput.placeholder = '如：谷时 / 峰时 / 涨价前'
-    labelInput.value = values.label
-    labelInput.oninput = () => { values.label = labelInput.value }
-
-    form.appendChild(uaField('供应商', vendorSel))
-    form.appendChild(uaField('模型', modelSel))
-    form.appendChild(uaField('匹配方式', matchSel))
-    form.appendChild(uaField('档位标签（可选）', labelInput))
-    box.body.appendChild(form)
-
-    const hints = document.createElement('div')
-    hints.className = 'dsh-ua-hints'
-    hints.append(vendorHint, modelHint)
-    box.body.appendChild(hints)
-
-    // ── 价格 ──
-    const priceForm = document.createElement('div')
-    priceForm.className = 'dsh-ua-form'
-    PRICE_FIELDS.forEach(([key, label, placeholder]) => {
-      const input = document.createElement('input')
-      input.type = 'number'
-      input.step = '0.0001'
-      input.min = '0'
-      input.placeholder = placeholder
-      input.value = values[key] === '' ? '' : String(values[key])
-      input.oninput = () => { values[key] = input.value }
-      priceForm.appendChild(uaField(label, input))
-    })
-    box.body.appendChild(priceForm)
-
-    // ── 时效：日期段 + 每日时段 ──
-    const validity = document.createElement('div')
-    validity.className = 'dsh-ua-validity'
-    validity.innerHTML = '<div class="dsh-ua-validity-title">⏱ 生效时效 <span class="dsh-ua-muted">留空 = 长期有效、全天适用</span></div>'
-    const dateForm = document.createElement('div')
-    dateForm.className = 'dsh-ua-form'
-    const fromInput = document.createElement('input')
-    fromInput.type = 'date'
-    fromInput.value = values.effectiveFrom
-    fromInput.oninput = () => { values.effectiveFrom = fromInput.value }
-    const toInput = document.createElement('input')
-    toInput.type = 'date'
-    toInput.value = values.effectiveTo
-    toInput.oninput = () => { values.effectiveTo = toInput.value }
-    dateForm.appendChild(uaField('生效起始日（含当天）', fromInput))
-    dateForm.appendChild(uaField('生效截止日（含当天）', toInput))
-    validity.appendChild(dateForm)
-
-    const winWrap = document.createElement('div')
-    winWrap.className = 'dsh-ua-windows'
-    const renderWindows = (): void => {
-      winWrap.textContent = ''
-      const title = document.createElement('div')
-      title.className = 'dsh-ua-hint'
-      title.textContent = windows.length === 0
-        ? '每日时段：未设置 = 全天都按这个价。峰谷计价请分别建两条（如谷时 00:30–08:30 一条、峰时 08:30–00:30 一条）。'
-        : '每日时段（按调用发生的本地时刻判定，结束时间早于开始时间即视为跨零点）：'
-      winWrap.appendChild(title)
-      windows.forEach((w, i) => {
-        const row = document.createElement('div')
-        row.className = 'dsh-ua-window-row'
-        const a = document.createElement('input')
-        a.type = 'time'
-        a.value = w.from
-        a.oninput = () => { windows[i].from = a.value }
-        const b = document.createElement('input')
-        b.type = 'time'
-        b.value = w.to
-        b.oninput = () => { windows[i].to = b.value }
-        const del = uaBtn('移除')
-        del.onclick = () => { windows.splice(i, 1); renderWindows() }
-        row.append(a, document.createTextNode(' 至 '), b, del)
-        winWrap.appendChild(row)
-      })
-      const add = uaBtn('＋ 添加时段')
-      add.onclick = () => { windows.push({ from: '00:30', to: '08:30' }); renderWindows() }
-      winWrap.appendChild(add)
-    }
-    renderWindows()
-    validity.appendChild(winWrap)
-    box.body.appendChild(validity)
-
-    // ── 提交 ──
-    const actions = document.createElement('div')
-    actions.className = 'dsh-ua-actions'
-    if (editing) {
-      const cancel = uaBtn('取消修改')
-      cancel.onclick = () => { editing = null; buildForm() }
-      actions.appendChild(cancel)
-    }
-    const save = uaBtn(editing ? '保存修改' : '新增定价')
-    save.onclick = async () => {
-      const payload: Record<string, unknown> = {
-        vendor: vendorSel.value,
-        model: modelSel.value,
-        matchType: matchSel.value,
-        label: values.label,
-        effectiveFrom: values.effectiveFrom,
-        effectiveTo: values.effectiveTo,
-        windows: windows.filter((w) => w.from && w.to),
-      }
-      PRICE_FIELDS.forEach(([key]) => { payload[key] = Number(values[key] || 0) })
-      if (!payload.vendor) { showToast('请选择供应商', '⚠️'); return }
-      try {
-        if (editing) {
-          await uaApi('/pricing', { method: 'PUT', body: JSON.stringify({ ...payload, id: editing.id }) })
-          showToast('定价已更新', '💰')
-        } else {
-          await uaApi('/pricing', { method: 'POST', body: JSON.stringify(payload) })
-          showToast('定价已新增', '💰')
-        }
-        void renderUaPricing(host)
-      } catch (e: any) {
-        showToast(e?.message || String(e), '⚠️')
-      }
-    }
-    actions.appendChild(save)
-    box.body.appendChild(actions)
-
-    syncModels()
-  }
-
-  function buildList(): void {
-    listBox.body.textContent = ''
-    if (list.length === 0) {
-      listBox.body.innerHTML = '<div class="dsh-ua-muted">还没有定价条目。没有价格时成本一律按 0 计。</div>'
-      return
-    }
-    const table = document.createElement('table')
-    table.className = 'dsh-ua-table'
-    const head = document.createElement('tr')
-    ;['供应商', '模型', '档位', '生效时效', '输入', '输出', '缓存读', '缓存写', '推理', '操作'].forEach((x) => {
-      const th = document.createElement('th')
-      th.textContent = x
-      head.appendChild(th)
-    })
-    table.appendChild(document.createElement('thead')).appendChild(head)
-    const tb = document.createElement('tbody')
-    const sorted = [...list].sort((a, b) =>
-      String(a.vendor).localeCompare(String(b.vendor))
-      || String(a.model).localeCompare(String(b.model))
-      || String(a.effectiveFrom || '').localeCompare(String(b.effectiveFrom || '')))
-    sorted.forEach((pr: any) => {
-      const v = vendors.find((x) => x.id === pr.vendor)
-      const tr = document.createElement('tr')
-      const cells: Array<[string, string]> = [
-        [pr.vendor, v?.host ? `${pr.vendor}\n${v.host}` : String(pr.vendor)],
-        [pr.model + (pr.matchType === 'prefix' ? ' *' : ''), pr.matchType === 'prefix' ? '前缀匹配' : '精确匹配'],
-        [pr.label || '—', ''],
-        [validityText(pr), ''],
-        [String(pr.inputPer1M ?? ''), ''],
-        [String(pr.outputPer1M ?? ''), ''],
-        [String(pr.cacheReadPer1M ?? ''), ''],
-        [String(pr.cacheWritePer1M ?? ''), ''],
-        [String(pr.reasoningPer1M ?? ''), ''],
-      ]
-      cells.forEach(([textVal, title]) => {
-        const td = document.createElement('td')
-        td.textContent = textVal
-        if (title) td.title = title
-        tr.appendChild(td)
-      })
-      const td = document.createElement('td')
-      td.style.whiteSpace = 'nowrap'
-      const edit = uaBtn('改')
-      edit.onclick = () => {
-        editing = pr
-        buildForm()
-        box.section.scrollIntoView({ behavior: 'smooth', block: 'start' })
-      }
-      const copy = uaBtn('复制为新档')
-      copy.onclick = () => {
-        // 峰谷/调价最常见的动作就是「照着现有这条再建一档」
-        editing = { ...pr, id: undefined, label: pr.label ? pr.label + ' 副本' : '' }
-        buildForm()
-        box.section.scrollIntoView({ behavior: 'smooth', block: 'start' })
-      }
-      const del = uaBtn('删')
-      del.onclick = async () => {
-        try {
-          await uaApi('/pricing', { method: 'DELETE', body: JSON.stringify({ id: pr.id }) })
-          void renderUaPricing(host)
-        } catch (e: any) { showToast(e?.message || String(e), '⚠️') }
-      }
-      td.append(edit, copy, del)
-      tr.appendChild(td)
-      tb.appendChild(tr)
-    })
-    table.appendChild(tb)
-    listBox.body.appendChild(table)
-
-    const note = document.createElement('div')
-    note.className = 'dsh-ua-hint'
-    note.textContent = '同一模型有多条时：先挑在调用时刻生效的，再取最具体的一条（限时段 > 限日期 > 长期）。'
-    listBox.body.appendChild(note)
-  }
-
-  buildForm()
-  buildList()
-}
-
-async function renderUaProjects(host: HTMLElement): Promise<void> {
-  host.textContent = ''
-  const box = uaPanel('计量司自己的工作区 / 项目映射（与卷宗项目相互独立）')
-  host.appendChild(box.section)
-  const listBox = uaPanel('工作区 / 项目目录')
-  host.appendChild(listBox.section)
-  try {
-    const [uaProjects, uaWorkspaces] = await Promise.all([uaApi('/projects'), uaApi('/workspaces')])
-    const form = document.createElement('div')
-    form.className = 'dsh-ua-form'
-    const ws = document.createElement('select')
-    ws.appendChild(new Option('选择工作区', ''))
-    ;(uaWorkspaces || []).forEach((w: any) => ws.appendChild(new Option(`${w.title} · ${w.path}`, w.path)))
-    const rootIn = document.createElement('input')
-    rootIn.placeholder = '项目根路径'
-    const nameIn = document.createElement('input')
-    nameIn.placeholder = '项目名称'
-    ws.onchange = () => { if (!rootIn.value) rootIn.value = ws.value }
-    form.append(uaField('工作区', ws, true), uaField('项目根路径', rootIn, true), uaField('项目名称', nameIn, true))
-    const save = uaBtn('保存映射')
-    save.onclick = async () => {
-      try {
-        await uaApi('/projects', { method: 'POST', body: JSON.stringify({ workspacePath: ws.value, rootPath: rootIn.value, name: nameIn.value }) })
-        showToast('项目映射已保存', '🗂️')
-        void renderUaProjects(host)
-      } catch (e: any) { showToast(e?.message || String(e), '⚠️') }
-    }
-    const actions = document.createElement('div')
-    actions.className = 'dsh-ua-actions'
-    actions.appendChild(save)
-    box.body.append(form, actions)
-
-    const table = document.createElement('table')
-    table.className = 'dsh-ua-table'
-    const head = document.createElement('tr')
-    ;['名称', '工作区', '根路径', '来源', '操作'].forEach((x) => {
-      const th = document.createElement('th')
-      th.textContent = x
-      head.appendChild(th)
-    })
-    table.appendChild(document.createElement('thead')).appendChild(head)
-    const tb = document.createElement('tbody')
-    ;(uaProjects || []).forEach((pr: any) => {
-      const tr = document.createElement('tr')
-      ;[pr.name, pr.workspacePath, pr.rootPath, pr.source].forEach((v) => {
-        const td = document.createElement('td')
-        td.textContent = String(v ?? '')
-        tr.appendChild(td)
-      })
-      const td = document.createElement('td')
-      if (pr.source === 'user') {
-        const del = uaBtn('删')
-        del.onclick = async () => {
-          try {
-            await uaApi('/projects', { method: 'DELETE', body: JSON.stringify({ id: pr.id }) })
-            void renderUaProjects(host)
-          } catch (e: any) { showToast(e?.message || String(e), '⚠️') }
-        }
-        td.appendChild(del)
-      }
-      tr.appendChild(td)
-      tb.appendChild(tr)
-    })
-    table.appendChild(tb)
-    listBox.body.appendChild(table)
-  } catch (e: any) {
-    box.body.textContent = '读取计量司数据失败：' + (e?.message || String(e))
-  }
-}
-
-function buildOverlay(close: () => void): HTMLElement {
+/** 组装全屏面板。独立网页场景不传 close（无退出按钮）；传了则显示 ✕。 */
+export function buildOverlay(close?: () => void): HTMLElement {
   const root = document.createElement('div')
   root.className = 'dsh-ph-overlay'
 
-  let state: { projects: Project[]; unassigned: Unassigned[]; meta: { lastArchiveAt: string | null } } = {
-    projects: [], unassigned: [], meta: { lastArchiveAt: null }
-  }
-  let workspaces: Workspace[] = []
+  let state: { projects: Project[]; meta: { lastSyncAt: string | null } } = { projects: [], meta: { lastSyncAt: null } }
+  let providers: ProvidersInfo['providers'] = {}
   let activeTab = 'all'
   let searchKeyword = ''
   let detailId: string | null = null
-  let timelineFilter = 'all' // 全部 / git / session / manual
+  let timelineFilter = 'all' // 全部 / git / manual
 
   // ─── 导航栏 ───
   const nav = document.createElement('div')
@@ -1713,13 +884,14 @@ function buildOverlay(close: () => void): HTMLElement {
       <div class="dsh-ph-crest">⚜️</div>
       <div class="dsh-ph-title-box">
         <div class="dsh-ph-title">皇家项目档案馆</div>
-        <div class="dsh-ph-subtitle">ROYAL ARCHIVES · 多工作区进度归整与典藏画廊</div>
+        <div class="dsh-ph-subtitle">ROYAL ARCHIVES · 以 Git 提交为准绳的卷宗编年</div>
       </div>
     </div>
     <div style="display:flex; align-items:center; gap:12px;">
       <button class="dsh-ph-btn dsh-ph-btn-primary" id="btn-new"><span>＋</span> 签署立项</button>
-      <button class="dsh-ph-btn" id="btn-archive"><span>↻</span> 同步最新进展</button>
-      <button class="dsh-ph-btn dsh-ph-btn-icon dsh-ph-btn-close" id="btn-close" title="按 ESC 退出">✕</button>
+      <button class="dsh-ph-btn" id="btn-sync"><span>↻</span> 同步全部提交</button>
+      <button class="dsh-ph-btn" id="btn-logout" title="退出登录"><span>👤</span> 退出</button>
+      ${close ? '<button class="dsh-ph-btn dsh-ph-btn-icon dsh-ph-btn-close" id="btn-close" title="按 ESC 退出">✕</button>' : ''}
     </div>
   `
   root.appendChild(nav)
@@ -1738,22 +910,32 @@ function buildOverlay(close: () => void): HTMLElement {
   content.className = 'dsh-ph-content'
   layout.appendChild(content)
 
-  // 绑定顶部动作
-  nav.querySelector('#btn-close')?.addEventListener('click', close)
+  nav.querySelector('#btn-close')?.addEventListener('click', () => close?.())
 
-  const btnArchive = nav.querySelector('#btn-archive') as HTMLButtonElement
-  btnArchive?.addEventListener('click', async () => {
-    btnArchive.disabled = true
-    btnArchive.innerHTML = `<span>⏳</span> 归档同步中…`
+  nav.querySelector('#btn-logout')?.addEventListener('click', async () => {
+    try { await api('/auth/logout', {}) } catch { /* 会话已失效也一样回登录 */ }
+    location.reload()
+  })
+
+  const btnSync = nav.querySelector('#btn-sync') as HTMLButtonElement
+  btnSync?.addEventListener('click', async () => {
+    btnSync.disabled = true
+    btnSync.innerHTML = `<span>⏳</span> 同步中…`
     try {
-      const res = await api('/archive', {})
-      showToast(`同步完成：Git 提交 ${res.gitAdded ?? 0} 条（${res.repos ?? 0} 个仓库），会话 ${res.archived} 条，未归档 ${res.unassigned} 条`, '🎉')
+      const res = await api('/sync', {})
+      const imported = (res.imported ?? []).length
+      showToast(
+        imported > 0
+          ? `同步完成：自动立项 ${imported} 个项目，新增 ${res.added ?? 0} 条提交`
+          : `同步完成：新增 ${res.added ?? 0} 条提交`,
+        (res.added ?? 0) > 0 || imported > 0 ? '📦' : 'ℹ️',
+      )
       await refresh()
     } catch (e: any) {
       showToast('同步失败: ' + e.message, '⚠️')
     } finally {
-      btnArchive.disabled = false
-      btnArchive.innerHTML = `<span>↻</span> 同步最新进展`
+      btnSync.disabled = false
+      btnSync.innerHTML = `<span>↻</span> 同步全部提交`
     }
   })
 
@@ -1782,6 +964,9 @@ function buildOverlay(close: () => void): HTMLElement {
         <div style="margin-bottom: 16px;">
           <label class="dsh-ph-field-lbl">卷宗背景与规划目标</label>
           <textarea id="new-desc" class="dsh-ph-control dsh-ph-textarea" placeholder="记录这份卷宗的核心背景、里程碑与预期成效..."></textarea>
+        </div>
+        <div style="font-size:12px;color:#8a9fc4;line-height:1.7;margin-bottom:8px;">
+          立项后进入详情页绑定仓库：纯闭源项目绑 Gitee 私有仓库；有开源部分的项目 Gitee + GitHub 各绑一个，镜像提交自动合并。
         </div>
         <div class="dsh-ph-modal-foot">
           <button class="dsh-ph-btn" id="modal-cancel">搁置</button>
@@ -1846,6 +1031,13 @@ function buildOverlay(close: () => void): HTMLElement {
     for (const p of state.projects) {
       if (counts[p.status] !== undefined) counts[p.status]++
     }
+    const repoCount = new Set(state.projects.flatMap((p) => p.repos.map((r) => `${r.provider}/${r.owner}/${r.repo}`))).size
+    const provRows = Object.entries(providers).map(([k, v]) => `
+      <div class="dsh-ph-aside-stat-row">
+        <span>${providerBadge(k)}</span>
+        <span class="dsh-ph-aside-stat-val">${v.configured ? '✓ 已配置' : '— 未配置'}</span>
+      </div>
+    `).join('')
 
     aside.innerHTML = `
       <div class="dsh-ph-aside-title">
@@ -1873,31 +1065,6 @@ function buildOverlay(close: () => void): HTMLElement {
           <span>👑 桂冠圆满陈列</span>
           <span class="dsh-ph-badge">${counts.done}</span>
         </button>
-        <button class="dsh-ph-menu-item ${activeTab === 'inbox' && !detailId ? 'active' : ''}" data-tab="inbox" style="margin-top: 10px; border-top: 1px solid rgba(225,207,170,0.12); padding-top: 12px;">
-          <span>📥 未归档散轶篇章</span>
-          <span class="dsh-ph-badge" style="background:#c5a468;color:#07102b;font-weight:700;">${state.unassigned.length}</span>
-        </button>
-      </div>
-
-      <div class="dsh-ph-aside-divider"></div>
-      <div class="dsh-ph-aside-title">
-        <span>典藏计量司</span>
-        <span>用量</span>
-      </div>
-      <div class="dsh-ph-menu">
-        <button class="dsh-ph-menu-item ${activeTab === 'ua-overview' && !detailId ? 'active' : ''}" data-tab="ua-overview">
-          <span>🔮 灵蕴总览·层级下钻</span>
-        </button>
-        <button class="dsh-ph-menu-item ${activeTab === 'ua-pricing' && !detailId ? 'active' : ''}" data-tab="ua-pricing">
-          <span>🪙 司库金律·模型定价</span>
-        </button>
-        <button class="dsh-ph-menu-item ${activeTab === 'ua-projects' && !detailId ? 'active' : ''}" data-tab="ua-projects">
-          <span>🏛️ 工坊司务·工作区消耗</span>
-        </button>
-      </div>
-      <div class="dsh-ph-aside-actions">
-        <button id="ua-rebuild" title="清空并重扫历史会话，重建计量司统计">↻ 重建</button>
-        <button id="ua-csv" title="导出计量司明细 CSV">⭳ CSV</button>
       </div>
 
       <div class="dsh-ph-aside-stats">
@@ -1913,9 +1080,11 @@ function buildOverlay(close: () => void): HTMLElement {
           <span class="dsh-ph-aside-stat-val">${counts.done} 卷</span>
         </div>
         <div class="dsh-ph-aside-stat-row">
-          <span>关联工作区</span>
-          <span class="dsh-ph-aside-stat-val">${workspaces.length} 个</span>
+          <span>关联远端仓库</span>
+          <span class="dsh-ph-aside-stat-val">${repoCount} 个</span>
         </div>
+        <div style="height:1px;background:rgba(225,207,170,0.12);margin:10px 0;"></div>
+        ${provRows}
       </div>
     `
 
@@ -1925,29 +1094,6 @@ function buildOverlay(close: () => void): HTMLElement {
         detailId = null
         render()
       })
-    })
-
-    const btnRebuild = aside.querySelector('#ua-rebuild') as HTMLButtonElement | null
-    btnRebuild?.addEventListener('click', async () => {
-      const label = btnRebuild.textContent
-      btnRebuild.disabled = true
-      btnRebuild.textContent = '⏳ 重建中'
-      try {
-        await uaApi('/rebuild', { method: 'POST' })
-        showToast('计量司已开始重扫历史会话', '📊')
-      } catch (e: any) {
-        showToast('重建失败: ' + (e?.message || e), '⚠️')
-      } finally {
-        btnRebuild.disabled = false
-        btnRebuild.textContent = label
-      }
-    })
-
-    aside.querySelector('#ua-csv')?.addEventListener('click', () => {
-      const a = document.createElement('a')
-      a.href = UA_API + '/export.csv'
-      a.download = 'dsh-usage-analytics.csv'
-      a.click()
     })
   }
 
@@ -1969,7 +1115,7 @@ function buildOverlay(close: () => void): HTMLElement {
       <div class="dsh-ph-view-title">${tabNameMap[activeTab] || '卷宗列表'} (${list.length})</div>
       <div class="dsh-ph-search-bar">
         <span class="dsh-ph-search-icon">🔍</span>
-        <input type="text" class="dsh-ph-search-input" placeholder="检索馆藏卷宗、描述..." value="${searchKeyword}" />
+        <input type="text" class="dsh-ph-search-input" placeholder="检索馆藏卷宗、描述..." value="${esc(searchKeyword)}" />
       </div>
     `
     const searchIn = head.querySelector('input') as HTMLInputElement
@@ -2015,7 +1161,6 @@ function buildOverlay(close: () => void): HTMLElement {
 
     for (const p of list) {
       const cfg = STATUS_CONFIG[p.status] || STATUS_CONFIG.idea
-      const boundWs = workspaces.filter((w) => p.workspaces.includes(w.id))
       const card = document.createElement('div')
       card.className = 'dsh-ph-card'
       card.onclick = () => {
@@ -2023,16 +1168,20 @@ function buildOverlay(close: () => void): HTMLElement {
         render()
       }
 
+      const repoChips = p.repos.length
+        ? p.repos.map((r) => `<span class="dsh-ph-ws-chip-sm" title="${esc(r.provider + ':' + r.owner + '/' + r.repo)}">${providerBadge(r.provider)} ${esc(r.owner)}/${esc(r.repo)}</span>`).join(' ')
+        : '<span style="color:#6f7c99;">未关联远端仓库</span>'
+
       card.innerHTML = `
         <div>
           <div class="dsh-ph-card-top">
-            <span class="dsh-ph-card-id">${p.id}</span>
+            <span class="dsh-ph-card-id">${esc(p.id)}</span>
             <span class="dsh-ph-seal-tag" style="background:${cfg.bg}; color:${cfg.color}; border:1px solid ${cfg.border};">
               ${cfg.seal} ${cfg.label}
             </span>
           </div>
-          <div class="dsh-ph-card-title">${p.name}</div>
-          <div class="dsh-ph-card-desc">${p.description || '<span style="opacity:0.4;font-style:italic;">暂无详细背景记录</span>'}</div>
+          <div class="dsh-ph-card-title">${esc(p.name)}</div>
+          <div class="dsh-ph-card-desc">${esc(p.description) || '<span style="opacity:0.4;font-style:italic;">暂无详细背景记录</span>'}</div>
         </div>
 
         <div class="dsh-ph-progress-box">
@@ -2044,9 +1193,7 @@ function buildOverlay(close: () => void): HTMLElement {
             <div class="dsh-ph-fill" style="width: ${p.progress}%;"></div>
           </div>
           <div class="dsh-ph-card-foot">
-            <div class="dsh-ph-ws-chips">
-              ${boundWs.length ? boundWs.map((w) => `<span class="dsh-ph-ws-chip-sm" title="${w.path}">📁 ${w.title}</span>`).join('') : '<span style="color:#6f7c99;">未关联工坊工作区</span>'}
-            </div>
+            <div class="dsh-ph-ws-chips">${repoChips}</div>
             <span>${timeAgo(p.updatedAt)}</span>
           </div>
         </div>
@@ -2057,81 +1204,7 @@ function buildOverlay(close: () => void): HTMLElement {
     wrap.appendChild(grid)
   }
 
-  // ─── 渲染未归档箱 ───
-  function renderInbox(): void {
-    content.innerHTML = `
-      <div class="dsh-ph-content-header">
-        <div class="dsh-ph-view-title">散轶篇章整编箱 (${state.unassigned.length})</div>
-      </div>
-    `
-    if (state.unassigned.length === 0) {
-      const emp = document.createElement('div')
-      emp.className = 'dsh-ph-empty'
-      emp.innerHTML = `
-        <div class="dsh-ph-empty-icon">👑</div>
-        <div class="dsh-ph-empty-text">所有工坊产出皆已整编归档！</div>
-        <div style="font-size:12px;color:#8a9fc4;margin-top:6px;">近期工作区会话均已对齐专属项目卷宗。</div>
-      `
-      content.appendChild(emp)
-      return
-    }
-
-    const list = document.createElement('div')
-    list.style.cssText = 'display:flex; flex-direction:column; gap:14px;'
-
-    for (const u of [...state.unassigned].reverse()) {
-      const item = document.createElement('div')
-      item.style.cssText = `
-        background: rgba(14, 28, 70, 0.65); border: 1px solid rgba(225, 207, 170, 0.25);
-        border-radius: 10px; padding: 20px 24px; display: flex; align-items: center;
-        justify-content: space-between; gap: 16px; backdrop-filter: blur(10px);
-      `
-      item.innerHTML = `
-        <div>
-          <div style="font-size:15px; font-weight:700; color:#fffdf8; font-family:Georgia,serif;">💬 ${esc(u.title)}</div>
-          <div style="font-size:12px; color:#8a9fc4; margin-top:6px; display:flex; gap:14px;">
-            <span>📂 来源工作区：${esc(u.workspace || '未知')}</span>
-            <span>⏱️ ${timeAgo(u.at)}</span>
-            <span style="color:#6f7c99;">${esc(u.sessionId)}</span>
-          </div>
-        </div>
-        <div style="display:flex; gap:8px; align-items:center;">
-          <select class="dsh-ph-control" style="min-width: 200px;">
-            <option value="">＋ 归入专属项目卷宗…</option>
-            ${state.projects.map((p) => `<option value="${esc(p.id)}">${esc(p.id)} · ${esc(p.name)}</option>`).join('')}
-          </select>
-          <button class="dsh-ph-btn" title="从整编箱移除，不归入任何卷宗">忽略</button>
-        </div>
-      `
-      const sel = item.querySelector('select') as HTMLSelectElement
-      sel.onchange = async () => {
-        if (!sel.value) return
-        sel.disabled = true
-        try {
-          // 走 assign：写进卷宗 + 从整编箱移除 + 顺带拉该项目的 Git 提交
-          const r = await api('/unassigned/assign', { id: sel.value, sessionId: u.sessionId })
-          showToast(r.gitAdded > 0 ? `已归入卷宗，并拉入 ${r.gitAdded} 条 Git 提交` : '已归入卷宗', '📥')
-          await refresh()
-        } catch (e: any) {
-          sel.disabled = false
-          showToast(e.message, '⚠️')
-        }
-      }
-      const btnSkip = item.querySelector('button') as HTMLButtonElement
-      btnSkip.onclick = async () => {
-        try {
-          await api('/unassigned/dismiss', { sessionId: u.sessionId })
-          showToast('已从整编箱移除', '🗑️')
-          await refresh()
-        } catch (e: any) { showToast(e.message, '⚠️') }
-      }
-      list.appendChild(item)
-    }
-
-    content.appendChild(list)
-  }
-
-  /** 一条时间线印记。Git 提交是主记录，渲染得比会话/手工更实。 */
+  /** 一条时间线印记。Git 提交是主记录，渲染得比手工记录更实。 */
   function renderEntry(entry: ProgressEntry): HTMLElement {
     const item = document.createElement('div')
     item.className = 'dsh-ph-entry'
@@ -2144,7 +1217,10 @@ function buildOverlay(close: () => void): HTMLElement {
         <div class="dsh-ph-node-dot git"></div>
         <div class="dsh-ph-entry-head">
           <span class="dsh-ph-entry-source">
-            <span class="dsh-ph-git-hash">${esc(c.short)}</span>
+            ${providerBadge(c.provider)}
+            ${c.url
+              ? `<a class="dsh-ph-git-hash" href="${esc(c.url)}" target="_blank" rel="noreferrer" style="text-decoration:none;">${esc(c.short)}</a>`
+              : `<span class="dsh-ph-git-hash">${esc(c.short)}</span>`}
             <span style="color:#eed299;">📦 ${esc(c.repoName)}</span>
             ${c.branch ? `<span style="color:#8a9fc4;">· ⑂ ${esc(c.branch)}</span>` : ''}
             ${c.author ? `<span style="color:#8a9fc4;">· ${esc(c.author)}</span>` : ''}
@@ -2177,14 +1253,10 @@ function buildOverlay(close: () => void): HTMLElement {
       return item
     }
 
-    const isSession = entry.kind === 'auto-archive'
     item.innerHTML = `
-      <div class="dsh-ph-node-dot ${isSession ? 'auto' : ''}"></div>
+      <div class="dsh-ph-node-dot"></div>
       <div class="dsh-ph-entry-head">
-        <span class="dsh-ph-entry-source">
-          ${isSession ? '💬 会话归档' : '✍️ 手工记录'}
-          ${entry.source ? `<span style="color:#8a9fc4;">· 📂 ${esc(entry.source)}</span>` : ''}
-        </span>
+        <span class="dsh-ph-entry-source">✍️ 手工记录</span>
         <span>${when}</span>
       </div>
       <div class="dsh-ph-entry-text">${esc(entry.text)}</div>
@@ -2193,81 +1265,83 @@ function buildOverlay(close: () => void): HTMLElement {
   }
 
   /**
-   * 仓库板块：显示探测/固定到的仓库、未提交改动数，并允许把项目钉到指定仓库。
-   * 没有仓库时必须说清楚原因——「什么都不显示」正是之前最坑的地方。
+   * 仓库板块：远端绑定列表（Gitee / GitHub）+ 绑定/解绑。
+   * 仓库不可达时明确写出原因，不能一片空白。
    */
   async function renderRepoBox(box: HTMLElement, p: Project): Promise<void> {
-    let repos: RepoStatus[] = []
-    let pinned: string[] = []
+    let repos: RepoSummary[] = []
     try {
       const r = await api(`/project/repos?id=${encodeURIComponent(p.id)}`)
       repos = r.repos ?? []
-      pinned = r.pinned ?? []
     } catch (e: any) {
       box.innerHTML = `<div style="font-size:12px;color:#fca5a5;">仓库勘查失败：${esc(e.message)}</div>`
       return
     }
 
     box.textContent = ''
-    if (repos.length === 0) {
+    if (p.repos.length === 0) {
       const empty = document.createElement('div')
       empty.className = 'dsh-ph-repo-empty'
       empty.innerHTML = `
-        <div style="font-size:13px;color:#eed299;font-weight:600;margin-bottom:6px;">未探测到 Git 仓库</div>
+        <div style="font-size:13px;color:#eed299;font-weight:600;margin-bottom:6px;">尚未绑定远端仓库</div>
         <div style="font-size:12px;color:#8a9fc4;line-height:1.7;">
-          此卷宗关联的工作区下没有 <code>.git</code> 目录，所以时间线里不会有任何提交记录。<br>
-          要么把项目绑定到一个 Git 仓库所在的工作区，要么在下面直接指定仓库绝对路径。
+          进展时间线以仓库提交为准绳——没有绑定就没有编年记录。<br>
+          纯闭源项目绑 Gitee 私有仓库即可；有开源部分的项目把 Gitee 和 GitHub 各绑一个，镜像提交自动按 hash 合并。
         </div>
       `
       box.appendChild(empty)
     } else {
       const list = document.createElement('div')
       list.className = 'dsh-ph-repo-list'
-      for (const r of repos) {
-        const isPinned = pinned.includes(r.path)
+      for (let i = 0; i < p.repos.length; i++) {
+        const ref = p.repos[i]
+        const r = repos[i]
         const card = document.createElement('div')
-        card.className = 'dsh-ph-repo' + (isPinned ? ' pinned' : '')
+        card.className = 'dsh-ph-repo'
+        const metaHtml = !r
+          ? '<div class="dsh-ph-repo-meta">状态未知</div>'
+          : r.ok
+            ? `
+              <div class="dsh-ph-repo-meta">
+                ${r.lastCommitAt ? `最后提交 ${timeAgo(r.lastCommitAt)}：${esc(r.lastSubject || '')}` : '尚无提交'}
+              </div>
+              ${r.description ? `<div class="dsh-ph-repo-meta" style="opacity:0.75;">${esc(r.description)}</div>` : ''}
+            `
+            : `<div class="dsh-ph-repo-meta" style="color:#fca5a5;">⚠️ ${esc(r.error || '无法访问')}</div>`
         card.innerHTML = `
           <div style="min-width:0;flex:1;">
             <div class="dsh-ph-repo-name">
-              📦 ${esc(r.name)}
-              <span class="dsh-ph-repo-branch">⑂ ${esc(r.branch)}</span>
-              ${r.dirty > 0 ? `<span class="dsh-ph-repo-dirty">● ${r.dirty} 个文件未提交</span>` : '<span class="dsh-ph-repo-clean">✓ 工作区干净</span>'}
-              ${r.ahead > 0 ? `<span class="dsh-ph-repo-dirty">↑ ${r.ahead} 未推送</span>` : ''}
+              ${providerBadge(ref.provider)}
+              ${r?.htmlUrl
+                ? `<a href="${esc(r.htmlUrl)}" target="_blank" rel="noreferrer" style="color:#fffdf8;text-decoration:none;">${esc(ref.owner)}/${esc(ref.repo)}</a>`
+                : `<span>${esc(ref.owner)}/${esc(ref.repo)}</span>`}
+              ${r?.ok && r.defaultBranch ? `<span class="dsh-ph-repo-branch">⑂ ${esc(r.defaultBranch)}</span>` : ''}
+              ${r?.ok ? (r.isPrivate ? '<span class="dsh-ph-repo-dirty">🔒 私有</span>' : '<span class="dsh-ph-repo-clean">🌍 公开</span>') : ''}
             </div>
-            <div class="dsh-ph-repo-meta">
-              ${r.lastCommitAt ? `最后提交 ${timeAgo(r.lastCommitAt)}：${esc(r.lastSubject)}` : '尚无提交'}
-            </div>
-            <div class="dsh-ph-repo-path">${esc(r.path)}</div>
+            ${metaHtml}
           </div>
-          <button class="dsh-ph-repo-pin">${isPinned ? '📌 已固定' : '固定此仓库'}</button>
+          <button class="dsh-ph-repo-pin">解除绑定</button>
         `
-        const pin = card.querySelector('.dsh-ph-repo-pin') as HTMLButtonElement
-        pin.onclick = async () => {
-          const next = isPinned ? pinned.filter((x) => x !== r.path) : [...pinned, r.path]
+        const unpin = card.querySelector('.dsh-ph-repo-pin') as HTMLButtonElement
+        unpin.onclick = async () => {
+          const next = p.repos.filter((x) => !(x.provider === ref.provider && x.owner === ref.owner && x.repo === ref.repo))
           try {
-            await api('/project/update', { id: p.id, repos: next })
-            showToast(isPinned ? '已取消固定' : '已固定，同步只看这些仓库', '📌')
+            await api('/project/update', { id: p.id, repos: next.map((x) => `${x.provider}:${x.owner}/${x.repo}`) })
+            showToast('已解除绑定', '📦')
             await refresh()
           } catch (e: any) { showToast(e.message, '⚠️') }
         }
         list.appendChild(card)
       }
       box.appendChild(list)
-      if (pinned.length > 0) {
-        const hint = document.createElement('div')
-        hint.style.cssText = 'font-size:11px;color:#8a9fc4;margin-top:8px;'
-        hint.textContent = `已固定 ${pinned.length} 个仓库——同步只抓这几个，取消全部固定则回到自动探测。`
-        box.appendChild(hint)
-      }
     }
 
-    // 手动指定仓库路径
+    // 绑定新仓库
     const adder = document.createElement('div')
     adder.className = 'dsh-ph-repo-adder'
     adder.innerHTML = `
-      <input type="text" class="dsh-ph-control" placeholder="手动指定仓库绝对路径，如 /Users/you/code/my-repo" />
-      <button class="dsh-ph-btn">加入</button>
+      <input type="text" class="dsh-ph-control" placeholder="绑定仓库：https://gitee.com/owner/repo 或 github:owner/repo" />
+      <button class="dsh-ph-btn">绑定</button>
     `
     const input = adder.querySelector('input') as HTMLInputElement
     const btn = adder.querySelector('button') as HTMLButtonElement
@@ -2275,8 +1349,8 @@ function buildOverlay(close: () => void): HTMLElement {
       const v = input.value.trim()
       if (!v) return
       try {
-        await api('/project/update', { id: p.id, repos: [...pinned, v] })
-        showToast('仓库已加入', '📦')
+        await api('/project/update', { id: p.id, repos: [...p.repos.map((x) => `${x.provider}:${x.owner}/${x.repo}`), v] })
+        showToast('仓库已绑定', '📦')
         await refresh()
       } catch (e: any) { showToast(e.message, '⚠️') }
     }
@@ -2307,12 +1381,13 @@ function buildOverlay(close: () => void): HTMLElement {
         <div class="dsh-ph-dossier-head">
           <div style="flex: 1;">
             <div style="display:flex; align-items:center; gap:8px; margin-bottom:4px;">
-              <span class="dsh-ph-card-id">${p.id}</span>
-              <span style="font-size:12px; color:#8a9fc4;">· 始建于 ${p.createdAt.slice(0, 10)}</span>
+              <span class="dsh-ph-card-id">${esc(p.id)}</span>
+              <span style="font-size:12px; color:#8a9fc4;">· 始建于 ${esc(p.createdAt.slice(0, 10))}</span>
             </div>
-            <input type="text" id="detail-name" class="dsh-ph-dossier-title-edit" value="${p.name}" />
+            <input type="text" id="detail-name" class="dsh-ph-dossier-title-edit" value="${esc(p.name)}" />
           </div>
           <div>
+            <button class="dsh-ph-btn" id="btn-pass" title="修改登录密码" style="padding:6px 10px;font-size:12px;"><span>🔑</span> 改密</button>
             <button class="dsh-ph-btn" id="btn-del" style="color: #fca5a5; border-color: rgba(239, 68, 68, 0.45); background: rgba(180, 50, 50, 0.25);">
               <span>🗑️</span> 销毁卷宗
             </button>
@@ -2347,20 +1422,13 @@ function buildOverlay(close: () => void): HTMLElement {
 
         <div style="margin-bottom: 24px;">
           <label class="dsh-ph-field-lbl">卷宗背景与纲领目标</label>
-          <textarea id="detail-desc" class="dsh-ph-control dsh-ph-textarea" placeholder="填写项目目标、关键里程碑、待办备忘...">${p.description || ''}</textarea>
-        </div>
-
-        <div style="margin-bottom: 30px;">
-          <label class="dsh-ph-field-lbl">
-            关联工坊工作区 <span style="font-weight:normal;color:#8a9fc4;">(每日同步引擎将抓取这些工作区的最新进展)</span>
-          </label>
-          <div class="dsh-ph-ws-wrap" id="ws-picker"></div>
+          <textarea id="detail-desc" class="dsh-ph-control dsh-ph-textarea" placeholder="填写项目目标、关键里程碑、待办备忘...">${esc(p.description || '')}</textarea>
         </div>
 
         <!-- 代码仓库：项目进展的事实来源 -->
         <div style="margin-bottom: 30px;">
           <label class="dsh-ph-field-lbl" style="display:flex; align-items:center; justify-content:space-between;">
-            <span>📦 关联代码仓库 <span style="font-weight:normal;color:#8a9fc4;">(进展以这些仓库的提交为准)</span></span>
+            <span>📦 关联远端仓库 <span style="font-weight:normal;color:#8a9fc4;">(进展以这些仓库的提交为准)</span></span>
             <button class="dsh-ph-btn" id="btn-git-sync" style="padding:5px 12px;font-size:11px;"><span>⟳</span> 拉取新提交</button>
           </label>
           <div id="repo-box"><div style="font-size:12px;color:#8a9fc4;padding:10px 0;">正在勘查仓库…</div></div>
@@ -2389,9 +1457,12 @@ function buildOverlay(close: () => void): HTMLElement {
       render()
     })
 
+    // 修改密码
+    wrap.querySelector('#btn-pass')?.addEventListener('click', () => openPasswordModal())
+
     // 删除按钮
     wrap.querySelector('#btn-del')?.addEventListener('click', () => {
-      confirmModal('销毁项目卷宗', `确定彻底移除项目「${p.name}」吗？所有历史印记也将一并封存销毁。`, async () => {
+      confirmModal('销毁项目卷宗', `确定彻底移除项目「${esc(p.name)}」吗？所有历史印记也将一并封存销毁。`, async () => {
         try {
           await api('/project/delete', { id: p.id })
           showToast('卷宗已销毁', '🗑️')
@@ -2452,27 +1523,6 @@ function buildOverlay(close: () => void): HTMLElement {
       await refresh()
     })
 
-    // 工作区选择器
-    const wsPicker = wrap.querySelector('#ws-picker') as HTMLElement
-    if (workspaces.length === 0) {
-      wsPicker.innerHTML = `<span style="font-size:12px;color:#8a9fc4;">暂无可绑定的活跃工作区</span>`
-    } else {
-      for (const w of workspaces) {
-        const isSelected = p.workspaces.includes(w.id)
-        const chip = document.createElement('div')
-        chip.className = `dsh-ph-ws-pill ${isSelected ? 'checked' : ''}`
-        chip.innerHTML = `<span>${isSelected ? '✓' : '＋'}</span> <span>${w.title}</span>`
-        chip.title = w.path
-        chip.onclick = async () => {
-          const next = isSelected ? p.workspaces.filter((id) => id !== w.id) : [...p.workspaces, w.id]
-          await api('/project/update', { id: p.id, workspaces: next })
-          showToast(isSelected ? `已解绑 ${w.title}` : `已关联 ${w.title}`)
-          await refresh()
-        }
-        wsPicker.appendChild(chip)
-      }
-    }
-
     // 增加进展印记
     const logInput = wrap.querySelector('#new-log-text') as HTMLInputElement
     const btnAddLog = wrap.querySelector('#btn-add-log') as HTMLButtonElement
@@ -2502,7 +1552,9 @@ function buildOverlay(close: () => void): HTMLElement {
       btnGitSync.innerHTML = '<span>⏳</span> 拉取中…'
       try {
         const r = await api('/project/sync', { id: p.id, full: true })
-        showToast(r.repos === 0 ? '未找到关联仓库，无提交可拉' : `拉入 ${r.added} 条新提交（扫描 ${r.repos} 个仓库）`, r.added ? '📦' : 'ℹ️')
+        const fails = (r.outcomes ?? []).filter((o: any) => !o.ok)
+        if (fails.length) showToast(`部分仓库同步失败：${fails.map((o: any) => `${o.fullName}（${o.error}）`).join('；')}`, '⚠️')
+        showToast(r.repos === 0 ? '未绑定仓库，无提交可拉' : `拉入 ${r.added} 条新提交（${r.repos} 个仓库）`, r.added ? '📦' : 'ℹ️')
         await refresh()
       } catch (e: any) {
         showToast(e.message, '⚠️')
@@ -2518,13 +1570,11 @@ function buildOverlay(close: () => void): HTMLElement {
     const counts = {
       all: p.log.length,
       git: p.log.filter((e) => e.kind === 'git-commit').length,
-      session: p.log.filter((e) => e.kind === 'auto-archive').length,
       manual: p.log.filter((e) => e.kind === 'manual').length,
     }
     const FILTERS: Array<[string, string, number]> = [
       ['all', '全部', counts.all],
       ['git', '📦 Git 提交', counts.git],
-      ['session', '💬 会话', counts.session],
       ['manual', '✍️ 手工', counts.manual],
     ]
     for (const [key, label, n] of FILTERS) {
@@ -2535,15 +1585,13 @@ function buildOverlay(close: () => void): HTMLElement {
       filterBar.appendChild(b)
     }
 
-    const kindOf = (e: ProgressEntry): string =>
-      e.kind === 'git-commit' ? 'git' : e.kind === 'auto-archive' ? 'session' : 'manual'
-    const visible = p.log.filter((e) => timelineFilter === 'all' || kindOf(e) === timelineFilter)
+    const visible = p.log.filter((e) => timelineFilter === 'all' || (timelineFilter === 'git' ? e.kind === 'git-commit' : e.kind === 'manual'))
 
     if (visible.length === 0) {
       stream.innerHTML = `
         <div style="padding: 28px 0; font-size:13px; color:#8a9fc4; text-align:center; font-family:Georgia,serif;">
           ${p.log.length === 0
-            ? '尚无编年印记。绑定含 .git 的工作区后点「拉取新提交」，或手工记上一笔。'
+            ? '尚无编年印记。绑定远端仓库后点「拉取新提交」，或手工记上一笔。'
             : '此分栏下暂无印记。'}
         </div>
       `
@@ -2556,26 +1604,48 @@ function buildOverlay(close: () => void): HTMLElement {
     content.appendChild(wrap)
   }
 
-  // ─── 典藏计量司视图（用量分析三页）───
-  function renderUsage(): void {
-    content.innerHTML = ''
-    const titleMap: Record<string, string> = {
-      'ua-overview': '🔮 典藏计量司 · 灵蕴总览与层级下钻',
-      'ua-pricing': '🪙 典藏计量司 · 司库金律与模型定价',
-      'ua-projects': '🏛️ 典藏计量司 · 工坊司务与工作区消耗',
-    }
-    const head = document.createElement('div')
-    head.className = 'dsh-ph-content-header'
-    head.innerHTML = `<div class="dsh-ph-view-title">${titleMap[activeTab] || '典藏计量司'}</div>`
-    content.appendChild(head)
-
-    const host = document.createElement('div')
-    host.className = 'dsh-ph-ua'
-    content.appendChild(host)
-
-    if (activeTab === 'ua-pricing') void renderUaPricing(host)
-    else if (activeTab === 'ua-projects') void renderUaProjects(host)
-    else renderUaOverview(host)
+  // ─── 修改密码 Modal ───
+  function openPasswordModal(): void {
+    const mask = document.createElement('div')
+    mask.className = 'dsh-ph-modal-mask'
+    mask.innerHTML = `
+      <div class="dsh-ph-modal-card" style="max-width:420px;">
+        <div class="dsh-ph-modal-title">🔑 更换登录密钥</div>
+        <div style="margin-bottom:14px;">
+          <label class="dsh-ph-field-lbl">原密码</label>
+          <input type="password" id="pass-old" class="dsh-ph-control" autocomplete="current-password" />
+        </div>
+        <div style="margin-bottom:14px;">
+          <label class="dsh-ph-field-lbl">新密码（至少 6 位）</label>
+          <input type="password" id="pass-new" class="dsh-ph-control" autocomplete="new-password" />
+        </div>
+        <div style="margin-bottom:8px;">
+          <label class="dsh-ph-field-lbl">确认新密码</label>
+          <input type="password" id="pass-new2" class="dsh-ph-control" autocomplete="new-password" />
+        </div>
+        <div class="dsh-ph-modal-foot">
+          <button class="dsh-ph-btn" id="pass-cancel">取消</button>
+          <button class="dsh-ph-btn dsh-ph-btn-primary" id="pass-ok">更换密钥</button>
+        </div>
+      </div>
+    `
+    document.body.appendChild(mask)
+    mask.querySelector('#pass-cancel')?.addEventListener('click', () => mask.remove())
+    mask.addEventListener('click', (e) => { if (e.target === mask) mask.remove() })
+    mask.querySelector('#pass-ok')?.addEventListener('click', async () => {
+      const oldP = (mask.querySelector('#pass-old') as HTMLInputElement).value
+      const newP = (mask.querySelector('#pass-new') as HTMLInputElement).value
+      const newP2 = (mask.querySelector('#pass-new2') as HTMLInputElement).value
+      if (newP.length < 6) return showToast('新密码至少 6 位', '⚠️')
+      if (newP !== newP2) return showToast('两次输入的新密码不一致', '⚠️')
+      try {
+        await api('/auth/password', { oldPassword: oldP, newPassword: newP })
+        showToast('密码已更换，下次登录请使用新密码', '🔑')
+        mask.remove()
+      } catch (e: any) {
+        showToast(e.message, '⚠️')
+      }
+    })
   }
 
   // ─── 统一视图渲染 ───
@@ -2583,10 +1653,6 @@ function buildOverlay(close: () => void): HTMLElement {
     renderAside()
     if (detailId) {
       renderDetail()
-    } else if (activeTab.startsWith('ua-')) {
-      renderUsage()
-    } else if (activeTab === 'inbox') {
-      renderInbox()
     } else {
       renderGrid()
     }
@@ -2595,23 +1661,31 @@ function buildOverlay(close: () => void): HTMLElement {
   // ─── 数据刷新 ───
   async function refresh(): Promise<void> {
     try {
-      const [st, ws] = await Promise.all([api('/state'), api('/workspaces')])
+      const [st, prov] = await Promise.all([api('/state'), api('/providers')])
       state = {
         projects: st.projects ?? [],
-        unassigned: st.unassigned ?? [],
-        meta: st.meta ?? { lastArchiveAt: null },
+        meta: st.meta ?? { lastSyncAt: null },
       }
-      workspaces = ws.workspaces ?? []
+      providers = prov.providers ?? {}
       render()
     } catch (e: any) {
       content.innerHTML = `
         <div class="dsh-ph-empty">
           <div class="dsh-ph-empty-icon">⚠️</div>
-          <div class="dsh-ph-empty-text">加载项目卷宗失败: ${e?.message || e}</div>
+          <div class="dsh-ph-empty-text">加载项目卷宗失败: ${esc(e?.message || e)}</div>
         </div>
       `
     }
   }
+
+  // 自动刷新：页面可见、没有正在编辑的输入框、没有弹窗时才刷
+  setInterval(() => {
+    if (document.hidden) return
+    if (document.querySelector('.dsh-ph-modal-mask')) return
+    const ae = document.activeElement
+    if (ae && ['INPUT', 'TEXTAREA', 'SELECT'].includes(ae.tagName)) return
+    void refresh()
+  }, 60_000)
 
   content.innerHTML = `
     <div class="dsh-ph-empty">
