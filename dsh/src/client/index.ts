@@ -59,6 +59,11 @@ interface RepoStatus {
 }
 
 interface Project {
+  /** 以下四个只有服务端来的项目才有：本机项目没有设备概念。 */
+  origin?: 'git' | 'device'
+  machines?: string[]
+  localPath?: string
+  localId?: string
   id: string
   name: string
   description: string
@@ -174,6 +179,12 @@ function ensureStyles(): void {
     }
 
     /* ─── 皇家档案馆顶部条 ─── */
+    /* 看服务器上的卷宗时进只读：远端卷宗只能看，改要回到它自己那台机上改 */
+    .dsh-ph-readonly .dsh-ph-btn-danger,
+    .dsh-ph-readonly .dsh-ph-detail-actions,
+    .dsh-ph-readonly .dsh-ph-entry-form,
+    .dsh-ph-readonly .dsh-ph-ws-picker { display: none !important; }
+    .dsh-ph-readonly .dsh-ph-card { cursor: default; }
     .dsh-ph-nav {
       display: flex; align-items: center; justify-content: space-between;
       padding: 16px 36px;
@@ -1884,6 +1895,10 @@ function buildOverlay(close: () => void): HTMLElement {
   let activeTab = 'all'
   let searchKeyword = ''
   let detailId: string | null = null
+  // 项目目录也要能切设备：本机 = 只看这台，服务器 = 看中枢上的全部/某台
+  let projSource: 'local' | 'hub' = 'local'
+  let projMachine = ''
+  let projMachines: Array<{ id: string; title: string }> = []
   let timelineFilter = 'all' // 全部 / git / session / manual
 
   // ─── 导航栏 ───
@@ -1898,6 +1913,11 @@ function buildOverlay(close: () => void): HTMLElement {
       </div>
     </div>
     <div style="display:flex; align-items:center; gap:12px;">
+      <select class="dsh-ph-btn" id="sel-src" title="卷宗来源">
+        <option value="local">📍 本机</option>
+        <option value="hub">☁ 服务器</option>
+      </select>
+      <select class="dsh-ph-btn" id="sel-machine" style="display:none;" title="按设备筛选卷宗"><option value="">🖧 全部设备</option></select>
       <button class="dsh-ph-btn dsh-ph-btn-primary" id="btn-new"><span>＋</span> 签署立项</button>
       <button class="dsh-ph-btn" id="btn-archive"><span>↻</span> 同步最新进展</button>
       <button class="dsh-ph-btn dsh-ph-btn-icon dsh-ph-btn-close" id="btn-close" title="按 ESC 退出">✕</button>
@@ -1937,6 +1957,30 @@ function buildOverlay(close: () => void): HTMLElement {
       btnArchive.innerHTML = `<span>↻</span> 同步最新进展`
     }
   })
+
+  const selSrc = nav.querySelector('#sel-src') as HTMLSelectElement
+  const selMachine = nav.querySelector('#sel-machine') as HTMLSelectElement
+  const btnNew = nav.querySelector('#btn-new') as HTMLButtonElement
+  function syncSourceUi(): void {
+    const hub = projSource === 'hub'
+    selMachine.style.display = hub ? '' : 'none'
+    // 远端卷宗是别处推上来的，这里只读——立项/归档都只对本机有意义
+    btnNew.disabled = hub
+    btnArchive.disabled = hub
+    root.classList.toggle('dsh-ph-readonly', hub)
+  }
+  selSrc.onchange = () => {
+    projSource = selSrc.value === 'hub' ? 'hub' : 'local'
+    projMachine = ''
+    detailId = null
+    syncSourceUi()
+    void refresh()
+  }
+  selMachine.onchange = () => {
+    projMachine = selMachine.value
+    detailId = null
+    void refresh()
+  }
 
   nav.querySelector('#btn-new')?.addEventListener('click', () => openCreateModal())
 
@@ -2199,7 +2243,8 @@ function buildOverlay(close: () => void): HTMLElement {
 
     for (const p of list) {
       const cfg = STATUS_CONFIG[p.status] || STATUS_CONFIG.idea
-      const boundWs = workspaces.filter((w) => p.workspaces.includes(w.id))
+      const boundWs = workspaces.filter((w) => (p.workspaces ?? []).includes(w.id))
+      const onMachines = (p.machines ?? []).map((id) => projMachines.find((m) => m.id === id)?.title || id)
       const card = document.createElement('div')
       card.className = 'dsh-ph-card'
       card.onclick = () => {
@@ -2229,7 +2274,13 @@ function buildOverlay(close: () => void): HTMLElement {
           </div>
           <div class="dsh-ph-card-foot">
             <div class="dsh-ph-ws-chips">
-              ${boundWs.length ? boundWs.map((w) => `<span class="dsh-ph-ws-chip-sm" title="${w.path}">📁 ${w.title}</span>`).join('') : '<span style="color:#6f7c99;">未关联工坊工作区</span>'}
+              ${projSource === 'hub'
+                ? (onMachines.length
+                    ? onMachines.map((t) => `<span class="dsh-ph-ws-chip-sm" title="${esc(p.localPath || '')}">${p.origin === 'device' ? '🖥' : '🌿'} ${esc(t)}</span>`).join('')
+                    : '<span style="color:#6f7c99;">服务端 Git 卷宗</span>')
+                : (boundWs.length
+                    ? boundWs.map((w) => `<span class="dsh-ph-ws-chip-sm" title="${w.path}">📁 ${w.title}</span>`).join('')
+                    : '<span style="color:#6f7c99;">未关联工坊工作区</span>')}
             </div>
             <span>${timeAgo(p.updatedAt)}</span>
           </div>
@@ -2642,7 +2693,7 @@ function buildOverlay(close: () => void): HTMLElement {
       wsPicker.innerHTML = `<span style="font-size:12px;color:#8a9fc4;">暂无可绑定的活跃工作区</span>`
     } else {
       for (const w of workspaces) {
-        const isSelected = p.workspaces.includes(w.id)
+        const isSelected = (p.workspaces ?? []).includes(w.id)
         const chip = document.createElement('div')
         chip.className = `dsh-ph-ws-pill ${isSelected ? 'checked' : ''}`
         chip.innerHTML = `<span>${isSelected ? '✓' : '＋'}</span> <span>${w.title}</span>`
@@ -2780,7 +2831,25 @@ function buildOverlay(close: () => void): HTMLElement {
   // ─── 数据刷新 ───
   async function refresh(): Promise<void> {
     try {
-      const [st, ws] = await Promise.all([api('/state'), api('/workspaces')])
+      let st: any
+      let ws: any
+      if (projSource === 'hub') {
+        const qs = new URLSearchParams({ path: '/api/state' })
+        if (projMachine) qs.set('machine', projMachine)
+        const r = await fetch(`${API}/hub/proxy?${qs.toString()}`)
+        const payload = await r.json()
+        if (!payload?.ok) throw new Error(payload?.error || '读取中枢失败')
+        st = payload.upstream ?? {}
+        ws = { workspaces: [] } // 远端没有本机工作区的概念
+        projMachines = st.machines ?? []
+        // 设备下拉按服务端返回的表重建，吊销/下线的机器不会留幽灵项
+        selMachine.innerHTML = ''
+        selMachine.appendChild(new Option('🖧 全部设备', ''))
+        for (const m of projMachines) selMachine.appendChild(new Option(`🖥 ${m.title || m.id}`, m.id))
+        selMachine.value = projMachines.some((m) => m.id === projMachine) ? projMachine : (projMachine = '')
+      } else {
+        ;[st, ws] = await Promise.all([api('/state'), api('/workspaces')])
+      }
       state = {
         projects: st.projects ?? [],
         unassigned: st.unassigned ?? [],

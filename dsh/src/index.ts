@@ -89,7 +89,9 @@ type JsonLike = string | number | boolean | null | JsonLike[] | { [key: string]:
 
 const STATUSES: ProjectStatus[] = ['idea', 'active', 'paused', 'done']
 const API_PREFIX = '/dsh-project-hub/api'
-const HUB_SYNC_CHECK_MS = 5 * 60 * 1000 // 每 5 分钟看一次是否到点
+const HUB_SYNC_CHECK_MS = 5 * 60 * 1000
+/** 一次同步最多抽多久的积压；到点就收手，剩下的下轮继续。 */
+const HUB_DRAIN_BUDGET_MS = 10 * 60 * 1000 // 每 5 分钟看一次是否到点
 const ARCHIVE_CHECK_MS = 30 * 60 * 1000 // 每 30 分钟检查一次是否到点
 
 type AppContext = Context & {
@@ -688,13 +690,28 @@ export function apply(ctx: AppContext, config: Config): void {
     if (!force && Date.now() - lastHubRunAt < intervalMs) return { skipped: '未到点' }
     hubBusy = true
     try {
-      const usage = await pushUsage(hub, usageEventsFile)
+      // 一轮只推 MAX_PER_RUN 条是为了控内存，不是为了慢慢来。
+      // 首次入网通常积压几万条，只推一轮的话面板上就是「服务器比本机少」，
+      // 得等好几个心跳才追平。这里一次抽干，用墙钟兜底防止卡死。
+      const drainUntil = Date.now() + HUB_DRAIN_BUDGET_MS
+      let round = await pushUsage(hub, usageEventsFile)
+      const usage = { sent: round.sent, accepted: round.accepted, duplicated: round.duplicated, more: round.more, rounds: 1 }
+      saveHub(hubFile, hub) // 每轮落一次游标：中途挂了也不用从头重推
+      while (round.more && round.sent > 0 && Date.now() < drainUntil) {
+        round = await pushUsage(hub, usageEventsFile)
+        usage.sent += round.sent
+        usage.accepted += round.accepted
+        usage.duplicated += round.duplicated
+        usage.more = round.more
+        usage.rounds += 1
+        saveHub(hubFile, hub)
+      }
       const projects = await pushProjects(hub, hubProjectPayloads())
       hub.lastError = null
       lastHubRunAt = Date.now()
       saveHub(hubFile, hub)
-      ctx.logger?.info?.('[' + name + '] 中枢同步：用量 ' + usage.sent + ' 条（新 ' + usage.accepted + ' / 重 ' + usage.duplicated + '）'
-        + (usage.more ? '，还有剩余下轮继续' : '') + '，项目 ' + JSON.stringify(projects?.data ?? projects))
+      ctx.logger?.info?.('[' + name + '] 中枢同步：用量 ' + usage.sent + ' 条 / ' + usage.rounds + ' 轮（新 ' + usage.accepted + ' / 重 ' + usage.duplicated + '）'
+        + (usage.more ? '，仍有剩余下轮继续' : '') + '，项目 ' + JSON.stringify(projects?.data ?? projects))
       return { usage, projects: projects?.data ?? projects }
     } catch (e) {
       hub.lastError = String((e as Error)?.message ?? e)
