@@ -37,6 +37,8 @@ const syncer = createSyncer(cfg, providers)
 // 之后只带 Authorization: Bearer，密码不落地在客户端。
 const usageHub = createUsageHub(cfg.dataDir)
 const DEVICE_SESSION_TTL = 365 * 24 * 60 * 60 * 1000
+/** 设备会话在 /api 下只允许这几条——推自己的项目、读列表。 */
+const DEVICE_API_ROUTES = new Set(['POST /project/device-sync', 'GET /state', 'GET /health'])
 
 function bearerToken(req: IncomingMessage): string | undefined {
   const raw = String(req.headers.authorization ?? '')
@@ -501,16 +503,29 @@ async function handleApi(req: IncomingMessage, res: ServerResponse): Promise<voi
     return ok(res, { username: u.username, role: u.role }, { 'set-cookie': sessionCookie(token, maxAge) })
   }
 
-  // ── 以下全部需要会话 ──
-  const session = auth.checkSession(readCookie(req, COOKIE_NAME))
+  // ── 以下全部需要会话：面板走 Cookie，各机 dsh 走 Bearer ──
+  const session = auth.checkSession(bearerToken(req) ?? readCookie(req, COOKIE_NAME))
   if (!session) {
     return send(res, 401, { ok: false, error: '未登录或会话已过期' })
   }
-  const isAdmin = session.role === 'admin'
+  const device = session.device ?? ''
+  // 设备会话只能走白名单：推自己的项目、读列表。别的一概不给。
+  if (device && !DEVICE_API_ROUTES.has(`${method} ${path}`)) {
+    return fail(res, 403, '设备会话仅可同步项目与读取列表')
+  }
+  // 和用量中枢同一条规矩：设备会话永远不算管理员，哪怕是 admin 账号入的网
+  const isAdmin = session.role === 'admin' && !device
 
   // viewer（临时账户）只读：除登出/改自己密码外的所有写入一律拒绝
-  if (!isAdmin && method === 'POST' && path !== '/auth/logout' && path !== '/auth/password') {
+  if (!isAdmin && !device && method === 'POST' && path !== '/auth/logout' && path !== '/auth/password') {
     return fail(res, 403, '临时账户为只读，仅可浏览')
+  }
+
+  if (method === 'POST' && path === '/project/device-sync') {
+    if (!device) return fail(res, 403, '该接口只接受设备会话')
+    const body = await readBody(req)
+    const result = store.upsertFromDevice(device, Array.isArray(body.projects) ? body.projects : [])
+    return ok(res, result)
   }
 
   if (method === 'POST' && path === '/auth/logout') {
@@ -546,7 +561,10 @@ async function handleApi(req: IncomingMessage, res: ServerResponse): Promise<voi
   }
 
   if (method === 'GET' && path === '/state') {
-    return ok(res, { projects: store.all(), meta: store.meta() })
+    // machine 为空 = 全部设备汇总；给定设备码 = 只看那台上的项目
+    const want = String(url.searchParams.get('machine') ?? '').trim()
+    const projects = want ? store.all().filter((p) => p.machines.includes(want)) : store.all()
+    return ok(res, { projects, meta: store.meta(), machines: usageHub.machineList() })
   }
 
   if (method === 'GET' && path === '/pulls') {

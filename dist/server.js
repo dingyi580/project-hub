@@ -112,6 +112,7 @@ var ProjectStore = class {
 	constructor(file) {
 		this.file = file;
 		this.data = loadStore(file);
+		this.migrate();
 	}
 	save() {
 		mkdirSync(dirname(this.file), { recursive: true });
@@ -137,6 +138,25 @@ var ProjectStore = class {
 		if (!p) throw new Error("项目不存在: " + id);
 		return p;
 	}
+	/** 老记录补齐设备字段：并库之前的项目一律算作远端来源。 */
+	migrate() {
+		let dirty = false;
+		for (const p of this.data.projects) {
+			if (p.origin === void 0) {
+				p.origin = "git";
+				dirty = true;
+			}
+			if (p.machine === void 0) {
+				p.machine = "";
+				dirty = true;
+			}
+			if (!Array.isArray(p.machines)) {
+				p.machines = [];
+				dirty = true;
+			}
+		}
+		if (dirty) this.save();
+	}
 	create(input) {
 		const name = String(input.name ?? "").trim();
 		if (!name) throw new Error("项目名称不能为空");
@@ -155,6 +175,10 @@ var ProjectStore = class {
 			status: STATUSES.includes(input.status) ? input.status : "idea",
 			progress: Math.max(0, Math.min(100, Number(input.progress ?? 0) || 0)),
 			repos,
+			origin: input.origin === "device" ? "device" : "git",
+			machine: String(input.machine ?? "").trim(),
+			machines: String(input.machine ?? "").trim() ? [String(input.machine).trim()] : [],
+			localPath: input.localPath ? String(input.localPath) : void 0,
 			lastGitSyncAt: null,
 			createdAt: now,
 			updatedAt: now,
@@ -211,6 +235,72 @@ var ProjectStore = class {
 		return entry;
 	}
 	/** 该项目已记录的提交 hash 集合——增量同步的去重依据。 */
+	/**
+	* 接收某台设备推上来的项目。身份两条路：
+	*  - 有远端 → 按 RepoRef 匹配，同一个仓库多机克隆自动并成一个项目
+	*  - 无远端 → 按 (设备码, localPath) 匹配，天生设备私有，不与别的机器合并
+	* 日志按 commit hash / 条目 id 去重，所以服务端 git 同步和设备推送谁先谁后都不会重复。
+	*/
+	upsertFromDevice(machine, items) {
+		const out = {
+			created: 0,
+			updated: 0,
+			logAdded: 0
+		};
+		if (!machine || !Array.isArray(items)) return out;
+		for (const item of items) {
+			const name = String(item?.name ?? "").trim();
+			if (!name) continue;
+			const parsed = parseRepoList(item.repos ?? []);
+			const repos = parsed.error ? [] : parsed.refs;
+			const localPath = item.localPath ? String(item.localPath) : "";
+			const keys = repos.map(serializeRepo);
+			let p = keys.length ? this.data.projects.find((x) => x.repos.some((r) => keys.includes(serializeRepo(r)))) : this.data.projects.find((x) => x.origin === "device" && x.machine === machine && x.localPath === localPath);
+			if (!p) {
+				if (!keys.length && !localPath) continue;
+				p = this.create({
+					name,
+					description: item.description ?? "",
+					status: item.status,
+					progress: item.progress,
+					repos: keys,
+					origin: keys.length ? "git" : "device",
+					machine: keys.length ? "" : machine,
+					localPath: keys.length ? void 0 : localPath
+				});
+				out.created += 1;
+			} else out.updated += 1;
+			if (!p.machines.includes(machine)) p.machines.push(machine);
+			if (!p.description && item.description) p.description = String(item.description);
+			if (p.origin === "device" && p.machine === machine) {
+				if (STATUSES.includes(item.status)) p.status = item.status;
+				if (item.progress !== void 0) p.progress = Math.max(0, Math.min(100, Number(item.progress) || 0));
+			}
+			const hashes = this.knownHashes(p.id);
+			const ids = new Set(p.log.map((l) => l.id));
+			for (const raw of Array.isArray(item.log) ? item.log : []) {
+				const commit = raw?.commit;
+				if (commit?.hash) {
+					if (hashes.has(String(commit.hash))) continue;
+					hashes.add(String(commit.hash));
+				} else if (raw?.id && ids.has(String(raw.id))) continue;
+				const entry = {
+					id: String(raw?.id ?? `D-${machine}-${p.log.length}-${Date.now()}`),
+					at: String(raw?.at ?? (/* @__PURE__ */ new Date()).toISOString()),
+					kind: raw?.kind === "git-commit" ? "git-commit" : "manual",
+					text: String(raw?.text ?? "")
+				};
+				if (commit?.hash) entry.commit = commit;
+				ids.add(entry.id);
+				p.log.push(entry);
+				out.logAdded += 1;
+			}
+			p.log.sort((a, b) => String(b.at).localeCompare(String(a.at)));
+			p.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+		}
+		this.save();
+		return out;
+	}
 	knownHashes(id) {
 		return new Set(this.find(id).log.map((e) => e.commit?.hash).filter(Boolean));
 	}
@@ -2042,6 +2132,12 @@ const providers = {
 const syncer = createSyncer(cfg, providers);
 const usageHub = createUsageHub(cfg.dataDir);
 const DEVICE_SESSION_TTL = 31536e6;
+/** 设备会话在 /api 下只允许这几条——推自己的项目、读列表。 */
+const DEVICE_API_ROUTES = /* @__PURE__ */ new Set([
+	"POST /project/device-sync",
+	"GET /state",
+	"GET /health"
+]);
 function bearerToken(req) {
 	const raw = String(req.headers.authorization ?? "");
 	return raw.toLowerCase().startsWith("bearer ") ? raw.slice(7).trim() || void 0 : void 0;
@@ -2455,13 +2551,21 @@ async function handleApi(req, res) {
 			role: u.role
 		}, { "set-cookie": sessionCookie(token, maxAge) });
 	}
-	const session = auth.checkSession(readCookie(req, COOKIE_NAME));
+	const session = auth.checkSession(bearerToken(req) ?? readCookie(req, COOKIE_NAME));
 	if (!session) return send(res, 401, {
 		ok: false,
 		error: "未登录或会话已过期"
 	});
-	const isAdmin = session.role === "admin";
-	if (!isAdmin && method === "POST" && path !== "/auth/logout" && path !== "/auth/password") return fail(res, 403, "临时账户为只读，仅可浏览");
+	const device = session.device ?? "";
+	if (device && !DEVICE_API_ROUTES.has(`${method} ${path}`)) return fail(res, 403, "设备会话仅可同步项目与读取列表");
+	const isAdmin = session.role === "admin" && !device;
+	if (!isAdmin && !device && method === "POST" && path !== "/auth/logout" && path !== "/auth/password") return fail(res, 403, "临时账户为只读，仅可浏览");
+	if (method === "POST" && path === "/project/device-sync") {
+		if (!device) return fail(res, 403, "该接口只接受设备会话");
+		const body = await readBody(req);
+		const result = store.upsertFromDevice(device, Array.isArray(body.projects) ? body.projects : []);
+		return ok(res, result);
+	}
 	if (method === "POST" && path === "/auth/logout") {
 		auth.dropSession(readCookie(req, COOKIE_NAME));
 		return ok(res, {}, { "set-cookie": clearCookie });
@@ -2491,10 +2595,15 @@ async function handleApi(req, res) {
 		auth.deleteUser(name);
 		return ok(res);
 	}
-	if (method === "GET" && path === "/state") return ok(res, {
-		projects: store.all(),
-		meta: store.meta()
-	});
+	if (method === "GET" && path === "/state") {
+		const want = String(url.searchParams.get("machine") ?? "").trim();
+		const projects = want ? store.all().filter((p) => p.machines.includes(want)) : store.all();
+		return ok(res, {
+			projects,
+			meta: store.meta(),
+			machines: usageHub.machineList()
+		});
+	}
 	if (method === "GET" && path === "/pulls") {
 		const refs = store.all().flatMap((p) => p.repos);
 		return ok(res, { pulls: await pullsForRefs(refs) });

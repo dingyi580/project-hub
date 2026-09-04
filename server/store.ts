@@ -48,6 +48,20 @@ export interface Project {
   status: ProjectStatus
   progress: number // 0-100
   repos: RepoRef[]
+  /**
+   * 记录从哪来：'git' = 服务端从远端拉的；'device' = 某台机器推上来的本地项目。
+   * 只是出身描述——内容合并一律按 commit hash 去重，不靠归属判谁说了算。
+   */
+  origin: 'git' | 'device'
+  /** origin==='device' 时的归属设备码；git 项目为空。 */
+  machine: string
+  /** 这个项目在哪些设备上出现过。同一个远端仓库多机克隆时会有多台。 */
+  machines: string[]
+  /**
+   * 无远端项目的身份组成部分（与 machine 一起唯一确定一个项目）。
+   * 客户端可以传目录全路径，也可以传哈希——服务端只当不透明键用，不解析。
+   */
+  localPath?: string
   /** 上次同步的截止时间；下次从这里（往前留 24h 重叠）继续拉。 */
   lastGitSyncAt?: string | null
   createdAt: string
@@ -124,6 +138,7 @@ export class ProjectStore {
   constructor(file: string) {
     this.file = file
     this.data = loadStore(file)
+    this.migrate()
   }
 
   private save(): void {
@@ -152,6 +167,17 @@ export class ProjectStore {
     return p
   }
 
+  /** 老记录补齐设备字段：并库之前的项目一律算作远端来源。 */
+  private migrate(): void {
+    let dirty = false
+    for (const p of this.data.projects) {
+      if (p.origin === undefined) { p.origin = 'git'; dirty = true }
+      if (p.machine === undefined) { p.machine = ''; dirty = true }
+      if (!Array.isArray(p.machines)) { p.machines = []; dirty = true }
+    }
+    if (dirty) this.save()
+  }
+
   create(input: Record<string, any>): Project {
     const name = String(input.name ?? '').trim()
     if (!name) throw new Error('项目名称不能为空')
@@ -170,6 +196,10 @@ export class ProjectStore {
       status: STATUSES.includes(input.status as ProjectStatus) ? (input.status as ProjectStatus) : 'idea',
       progress: Math.max(0, Math.min(100, Number(input.progress ?? 0) || 0)),
       repos,
+      origin: input.origin === 'device' ? 'device' : 'git',
+      machine: String(input.machine ?? '').trim(),
+      machines: String(input.machine ?? '').trim() ? [String(input.machine).trim()] : [],
+      localPath: input.localPath ? String(input.localPath) : undefined,
       lastGitSyncAt: null,
       createdAt: now,
       updatedAt: now,
@@ -238,6 +268,81 @@ export class ProjectStore {
   }
 
   /** 该项目已记录的提交 hash 集合——增量同步的去重依据。 */
+  /**
+   * 接收某台设备推上来的项目。身份两条路：
+   *  - 有远端 → 按 RepoRef 匹配，同一个仓库多机克隆自动并成一个项目
+   *  - 无远端 → 按 (设备码, localPath) 匹配，天生设备私有，不与别的机器合并
+   * 日志按 commit hash / 条目 id 去重，所以服务端 git 同步和设备推送谁先谁后都不会重复。
+   */
+  upsertFromDevice(machine: string, items: any[]): { created: number; updated: number; logAdded: number } {
+    const out = { created: 0, updated: 0, logAdded: 0 }
+    if (!machine || !Array.isArray(items)) return out
+    for (const item of items) {
+      const name = String(item?.name ?? '').trim()
+      if (!name) continue
+      const parsed = parseRepoList(item.repos ?? [])
+      const repos = parsed.error ? [] : parsed.refs
+      const localPath = item.localPath ? String(item.localPath) : ''
+      const keys = repos.map(serializeRepo)
+
+      let p = keys.length
+        ? this.data.projects.find((x) => x.repos.some((r) => keys.includes(serializeRepo(r))))
+        : this.data.projects.find((x) => x.origin === 'device' && x.machine === machine && x.localPath === localPath)
+
+      if (!p) {
+        if (!keys.length && !localPath) continue // 无远端又无路径 = 没有身份，拒收
+        p = this.create({
+          name,
+          description: item.description ?? '',
+          status: item.status,
+          progress: item.progress,
+          repos: keys,
+          origin: keys.length ? 'git' : 'device',
+          machine: keys.length ? '' : machine,
+          localPath: keys.length ? undefined : localPath,
+        })
+        out.created += 1
+      } else {
+        out.updated += 1
+      }
+
+      if (!p.machines.includes(machine)) p.machines.push(machine)
+      // 描述只补空，不覆盖面板上手工写的
+      if (!p.description && item.description) p.description = String(item.description)
+      // 本机自己的项目，状态/进度以设备为准；共享的 git 项目不让单台机器改
+      if (p.origin === 'device' && p.machine === machine) {
+        if (STATUSES.includes(item.status as ProjectStatus)) p.status = item.status as ProjectStatus
+        if (item.progress !== undefined) p.progress = Math.max(0, Math.min(100, Number(item.progress) || 0))
+      }
+
+      const hashes = this.knownHashes(p.id)
+      const ids = new Set(p.log.map((l) => l.id))
+      for (const raw of Array.isArray(item.log) ? item.log : []) {
+        const commit = raw?.commit
+        if (commit?.hash) {
+          if (hashes.has(String(commit.hash))) continue
+          hashes.add(String(commit.hash))
+        } else if (raw?.id && ids.has(String(raw.id))) {
+          continue
+        }
+        const entry: ProgressEntry = {
+          id: String(raw?.id ?? `D-${machine}-${p.log.length}-${Date.now()}`),
+          at: String(raw?.at ?? new Date().toISOString()),
+          kind: raw?.kind === 'git-commit' ? 'git-commit' : 'manual',
+          text: String(raw?.text ?? ''),
+        }
+        if (commit?.hash) entry.commit = commit
+        ids.add(entry.id)
+        p.log.push(entry)
+        out.logAdded += 1
+      }
+      p.log.sort((a, b) => String(b.at).localeCompare(String(a.at)))
+      p.updatedAt = new Date().toISOString()
+    }
+    this.save()
+    return out
+  }
+
   knownHashes(id: string): Set<string> {
     return new Set(this.find(id).log.map((e) => e.commit?.hash).filter(Boolean) as string[])
   }
