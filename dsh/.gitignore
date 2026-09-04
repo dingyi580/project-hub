@@ -6,3 +6,4 @@ lib/
 .DS_Store
 .env
 src/client/*.backup-*.ts
+collectors/__pycache__/

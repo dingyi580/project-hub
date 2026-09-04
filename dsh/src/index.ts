@@ -20,6 +20,7 @@ import { homedir, hostname } from 'node:os'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import z from 'schemastery'
 import { enroll, ensureDeviceCode, hubGet, loadHub, projectPayload, pushProjects, pushUsage, saveHub, type HubState } from './hub-sync.js'
+import { collectorHome, collectorStatus, findPython, provision, runCollectors } from './collectors.js'
 
 // ═══ 数据模型 ═══
 
@@ -122,6 +123,12 @@ export interface Config {
   gitScanDepth: number
   /** 向自建中枢推送用量与项目的间隔（分钟）。未入网时不生效。 */
   hubSyncIntervalMin: number
+  /** 装上插件就自动给 Claude Code / Codex / ZCode / Kimi 布设用量采集。 */
+  autoCollectors: boolean
+  /** 定时跑一遍采集器的间隔（分钟）。无回调的那几家全靠它。 */
+  collectorIntervalMin: number
+  /** 本机 DSH 的端口，采集器把数据投到这里。 */
+  dshPort: number
 }
 
 export const Config = z.object({
@@ -131,6 +138,9 @@ export const Config = z.object({
   gitLookbackDays: z.number().min(1).default(30),
   gitScanDepth: z.number().min(1).max(3).default(2),
   hubSyncIntervalMin: z.number().min(1).default(15),
+  autoCollectors: z.boolean().default(true),
+  collectorIntervalMin: z.number().min(1).default(10),
+  dshPort: z.number().min(1).max(65535).default(3080),
 })
 
 // ═══ 存储 ═══
@@ -729,6 +739,46 @@ export function apply(ctx: AppContext, config: Config): void {
     }, HUB_SYNC_CHECK_MS)
   }
 
+  // ─── 用量采集器：装上插件就自动布设，不用再手工改 settings.json / config.toml ───
+  let collectorBusy = false
+  let lastCollectAt = 0
+  async function runCollectorsOnce(force = false): Promise<any> {
+    if (!config.autoCollectors) return { skipped: '已关闭自动采集' }
+    if (collectorBusy) return { skipped: '上一轮还在跑' }
+    if (!force && Date.now() - lastCollectAt < config.collectorIntervalMin * 60 * 1000) return { skipped: '未到点' }
+    collectorBusy = true
+    try {
+      const r = await runCollectors(collectorHome(), findPython())
+      lastCollectAt = Date.now()
+      if (r.collected) {
+        const parts = Object.entries(r.collected).filter(([, n]) => Number(n) > 0).map(([k, n]) => `${k} ${n}`)
+        if (parts.length) ctx.logger?.info?.('[' + name + '] 采集：' + parts.join('，') + '，投递 ' + (r.uploaded ?? 0))
+      }
+      return r
+    } finally {
+      collectorBusy = false
+    }
+  }
+
+  if (config.autoCollectors) {
+    try {
+      const report = provision(config.dshPort)
+      const notes = [
+        report.copied.length ? `铺了 ${report.copied.length} 个脚本` : '',
+        report.claude.changed ? 'Claude Code hook ' + report.claude.detail : '',
+        report.codex.changed ? 'Codex notify ' + report.codex.detail : '',
+        report.python ? '' : '没找到 python3，采集不会跑',
+      ].filter(Boolean)
+      ctx.logger?.info?.('[' + name + '] 采集器布设于 ' + report.dir + (notes.length ? '：' + notes.join('；') : '：已是最新'))
+    } catch (e) {
+      ctx.logger?.warn?.('[' + name + '] 采集器布设失败：' + String((e as Error)?.message ?? e))
+    }
+    // 无回调的那几家（ZCode、Kimi）全靠这个定时器；有回调的这里只是兜底
+    ctx.setInterval(() => {
+      void runCollectorsOnce(false).catch((e) => ctx.logger?.warn?.('[' + name + '] 采集失败：' + String(e?.message ?? e)))
+    }, 60 * 1000)
+  }
+
   // ─── HTTP API（供 client 面板）───
 
   const send = (res: ServerResponse, code: number, body: unknown): void => {
@@ -796,6 +846,19 @@ export function apply(ctx: AppContext, config: Config): void {
           hub = { ...hub, token: '', lastError: null }
           saveHub(hubFile, hub)
           return send(res, 200, { ok: true, hub: hubPublic() })
+        }
+
+        // ── 采集器：状态 / 修复接入 / 立即采集 ──
+        if (req.method === 'GET' && path === '/collectors') {
+          return send(res, 200, { ok: true, collectors: { ...collectorStatus(), enabled: config.autoCollectors, intervalMin: config.collectorIntervalMin } })
+        }
+        if (req.method === 'POST' && path === '/collectors/repair') {
+          const report = provision(config.dshPort)
+          return send(res, 200, { ok: true, report, collectors: collectorStatus() })
+        }
+        if (req.method === 'POST' && path === '/collectors/run') {
+          const r = await runCollectorsOnce(true)
+          return send(res, 200, { ok: true, result: r, collectors: collectorStatus() })
         }
 
         if (req.method === 'GET' && path === '/workspaces') {

@@ -1423,7 +1423,8 @@ async function renderUaHub(host: HTMLElement): Promise<void> {
   host.textContent = ''
   const statusPanel = uaPanel('中枢连接状态')
   const formPanel = uaPanel('入网 —— 填服务端地址与面板账号，换取本机设备令牌')
-  host.append(statusPanel.section, formPanel.section)
+  const collPanel = uaPanel('用量采集器 —— 装上插件即自动布设，无需手工配置')
+  host.append(statusPanel.section, formPanel.section, collPanel.section)
 
   const line = (k: string, v: string): HTMLElement => {
     const row = document.createElement('div')
@@ -1481,6 +1482,78 @@ async function renderUaHub(host: HTMLElement): Promise<void> {
     statusPanel.body.appendChild(actions)
   }
 
+  /** 采集器一览：各家装没装、接没接、靠什么触发。 */
+  async function paintCollectors(): Promise<void> {
+    collPanel.body.textContent = ''
+    let c: any = {}
+    try { c = (await api('/collectors')).collectors ?? {} } catch (e: any) {
+      collPanel.body.appendChild(line('读取失败', e?.message || String(e)))
+      return
+    }
+    const head = document.createElement('div')
+    head.className = 'dsh-ua-kpis'
+    head.append(
+      line('落地目录', c.dir || '—'),
+      line('python3', c.python || '未找到（采集不会跑）'),
+      line('定时兜底', c.enabled ? `每 ${c.intervalMin} 分钟` : '已关闭'),
+      line('已采文件', c.events ? `${(Number(c.events) / 1048576).toFixed(1)} MB` : '—'),
+    )
+    collPanel.body.appendChild(head)
+
+    const table = document.createElement('table')
+    table.className = 'dsh-ua-table'
+    table.innerHTML = '<thead><tr><th>来源</th><th>本机</th><th>接入</th><th>触发方式</th><th>上次采集</th></tr></thead>'
+    const tb = document.createElement('tbody')
+    for (const srcRow of (c.sources ?? [])) {
+      const tr = document.createElement('tr')
+      const dot = (ok: boolean, yes: string, no: string) =>
+        `<span style="color:${ok ? '#7fd1a0' : '#9ab0da'}">${ok ? '● ' + yes : '○ ' + no}</span>`
+      tr.innerHTML = `<td>${esc(srcRow.label)}</td>`
+        + `<td>${dot(srcRow.installed, '已装', '未装')}</td>`
+        + `<td>${srcRow.installed ? dot(srcRow.wired, '已接入', '未接入') : '<span style="opacity:.4">—</span>'}</td>`
+        + `<td style="opacity:.75">${esc(srcRow.trigger)}</td>`
+        + `<td>${srcRow.lastAt ? esc(timeAgo(srcRow.lastAt)) : '—'}</td>`
+      tb.appendChild(tr)
+    }
+    table.appendChild(tb)
+    collPanel.body.appendChild(table)
+
+    const note = document.createElement('div')
+    note.className = 'dsh-ua-muted'
+    note.style.margin = '10px 0'
+    note.textContent = '经 DSH 自己发起的调用（各家网关、Kimi Coding 等）由计量司原生记账，不在此列；'
+      + '这里只管 DSH 之外的软件。'
+    collPanel.body.appendChild(note)
+
+    const acts = document.createElement('div')
+    acts.className = 'dsh-ua-toolbar'
+    const runBtn = uaBtn('⟳ 立即采集')
+    runBtn.onclick = async () => {
+      runBtn.disabled = true
+      runBtn.textContent = '采集中…'
+      try {
+        const r = await api('/collectors/run', {})
+        const got = r.result?.collected ?? {}
+        const parts = Object.entries(got).map(([k, v]) => `${k} ${v}`).join('，')
+        showToast(parts ? `采集完成：${parts}` : (r.result?.skipped || '完成'), '⟳')
+      } catch (e: any) { showToast(e?.message || '采集失败', '⚠️') }
+      runBtn.disabled = false
+      runBtn.textContent = '⟳ 立即采集'
+      void paintCollectors()
+    }
+    const fixBtn = uaBtn('✚ 修复接入')
+    fixBtn.onclick = async () => {
+      try {
+        const r = await api('/collectors/repair', {})
+        const rep = r.report ?? {}
+        showToast(`已布设：${[rep.claude?.detail, rep.codex?.detail].filter(Boolean).join('；') || '无需改动'}`, '✚')
+      } catch (e: any) { showToast(e?.message || '布设失败', '⚠️') }
+      void paintCollectors()
+    }
+    acts.append(runBtn, fixBtn)
+    collPanel.body.appendChild(acts)
+  }
+
   const baseUrl = document.createElement('input')
   baseUrl.placeholder = 'https://hub.example.com'
   const username = document.createElement('input')
@@ -1505,6 +1578,7 @@ async function renderUaHub(host: HTMLElement): Promise<void> {
   formPanel.body.appendChild(form)
 
   await paint()
+  await paintCollectors()
 }
 
 interface CatalogModel { id: string; calls: number; configured: boolean; lastSeen: string | null }
