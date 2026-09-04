@@ -36,6 +36,8 @@ const syncer = createSyncer(cfg, providers)
 // 用量统计中枢（对齐 dsh usage-analytics）。各机凭「账号密码 + 设备码」登录换设备会话，
 // 之后只带 Authorization: Bearer，密码不落地在客户端。
 const usageHub = createUsageHub(cfg.dataDir)
+/** 设备筛选里的特殊档：服务端从远端拉的、还没归到任何机器上的项目。 */
+const UNMACHINED = '__unmachined__'
 const DEVICE_SESSION_TTL = 365 * 24 * 60 * 60 * 1000
 /** 设备会话在 /api 下只允许这几条——推自己的项目、读列表。 */
 const DEVICE_API_ROUTES = new Set(['POST /project/device-sync', 'GET /state', 'GET /health'])
@@ -570,10 +572,21 @@ async function handleApi(req: IncomingMessage, res: ServerResponse): Promise<voi
     const mine = visible
       ? store.all().filter((p) => (seeServerGit && p.origin === 'git') || p.machines.some((m) => visible.has(m)))
       : store.all()
-    // machine 为空 = 全部设备汇总；给定设备码 = 只看那台上的项目
+    // 「全部设备」必须等于各台相加，所以它只算落到了机器上的项目。
+    // 服务端自己从远端拉、还没在任何机器上出现过的那批单独一档（UNMACHINED），
+    // 混进「全部」会让两个数永远对不上。
     const want = String(url.searchParams.get('machine') ?? '').trim()
-    const projects = want ? mine.filter((p) => p.machines.includes(want)) : mine
-    return ok(res, { projects, meta: store.meta(), machines: usageHub.machineList(isAdmin ? undefined : session.username) })
+    const onDevice = mine.filter((p) => p.machines.length > 0)
+    const unmachined = mine.filter((p) => p.machines.length === 0)
+    const projects = want === UNMACHINED ? unmachined
+      : want ? onDevice.filter((p) => p.machines.includes(want))
+      : onDevice
+    return ok(res, {
+      projects,
+      meta: store.meta(),
+      machines: usageHub.machineList(isAdmin ? undefined : session.username),
+      unmachinedCount: unmachined.length,
+    })
   }
 
   if (method === 'GET' && path === '/pulls') {

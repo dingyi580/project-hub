@@ -2142,6 +2142,8 @@ const providers = {
 };
 const syncer = createSyncer(cfg, providers);
 const usageHub = createUsageHub(cfg.dataDir);
+/** 设备筛选里的特殊档：服务端从远端拉的、还没归到任何机器上的项目。 */
+const UNMACHINED = "__unmachined__";
 const DEVICE_SESSION_TTL = 31536e6;
 /** 设备会话在 /api 下只允许这几条——推自己的项目、读列表。 */
 const DEVICE_API_ROUTES = /* @__PURE__ */ new Set([
@@ -2611,11 +2613,14 @@ async function handleApi(req, res) {
 		const seeServerGit = session.role === "admin";
 		const mine = visible ? store.all().filter((p) => seeServerGit && p.origin === "git" || p.machines.some((m) => visible.has(m))) : store.all();
 		const want = String(url.searchParams.get("machine") ?? "").trim();
-		const projects = want ? mine.filter((p) => p.machines.includes(want)) : mine;
+		const onDevice = mine.filter((p) => p.machines.length > 0);
+		const unmachined = mine.filter((p) => p.machines.length === 0);
+		const projects = want === UNMACHINED ? unmachined : want ? onDevice.filter((p) => p.machines.includes(want)) : onDevice;
 		return ok(res, {
 			projects,
 			meta: store.meta(),
-			machines: usageHub.machineList(isAdmin ? void 0 : session.username)
+			machines: usageHub.machineList(isAdmin ? void 0 : session.username),
+			unmachinedCount: unmachined.length
 		});
 	}
 	if (method === "GET" && path === "/pulls") {

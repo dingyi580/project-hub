@@ -229,6 +229,42 @@ function ensureStyles(): void {
       box-shadow: 0 4px 16px rgba(225, 191, 124, 0.25), inset 0 1px 0 rgba(255, 255, 255, 0.25);
     }
     .dsh-ph-btn:active { transform: translateY(0); }
+    /* 服务器视角下立项/归档是关着的，得让人看出来它关了 */
+    .dsh-ph-btn:disabled, .dsh-ph-btn:disabled:hover {
+      opacity: 0.38; cursor: not-allowed; transform: none; filter: grayscale(0.7);
+      box-shadow: none;
+    }
+
+    /* 顶栏的来源/设备下拉：外形跟 .dsh-ph-btn 一致，只是把三角自己画上去，
+       否则原生 select 一放进这排烫金按钮里就露馅。 */
+    .dsh-ph-sel {
+      appearance: none; -webkit-appearance: none;
+      padding: 8px 30px 8px 14px; border-radius: 6px; font-size: 13px; font-weight: 600;
+      font-family: Georgia, 'Times New Roman', 'Songti SC', serif;
+      border: 1px solid rgba(225, 207, 170, 0.35);
+      background-color: rgba(18, 35, 78, 0.7); color: #f8f6f0;
+      background-image: linear-gradient(45deg, transparent 50%, rgba(238, 210, 153, 0.9) 50%),
+                        linear-gradient(135deg, rgba(238, 210, 153, 0.9) 50%, transparent 50%);
+      background-position: calc(100% - 16px) 52%, calc(100% - 11px) 52%;
+      background-size: 5px 5px, 5px 5px;
+      background-repeat: no-repeat;
+      cursor: pointer; outline: none; max-width: 190px;
+      text-overflow: ellipsis; white-space: nowrap;
+      box-shadow: 0 2px 8px rgba(0, 0, 0, 0.25), inset 0 1px 0 rgba(255, 255, 255, 0.1);
+      transition: all 0.2s cubic-bezier(0.16, 1, 0.3, 1);
+    }
+    .dsh-ph-sel:hover {
+      background-color: rgba(30, 56, 126, 0.85); border-color: rgba(238, 210, 153, 0.8);
+      color: #fff; transform: translateY(-1px);
+    }
+    .dsh-ph-sel:focus { border-color: #eed299; box-shadow: 0 0 12px rgba(225, 191, 124, 0.3); }
+    .dsh-ph-sel option { background: #0b1738; color: #f8f6f0; font-family: -apple-system, sans-serif; }
+    /* 顶栏一组：来源和设备贴在一起，读起来是一个整体控件 */
+    .dsh-ph-scope { display: inline-flex; align-items: center; gap: 6px; }
+    .dsh-ph-scope::before {
+      content: '视野'; font-size: 11px; letter-spacing: 2px; color: rgba(238, 210, 153, 0.6);
+      font-family: Georgia, 'Songti SC', serif; margin-right: 2px;
+    }
 
     /* 鎏金烫印立项按钮 */
     .dsh-ph-btn-primary {
@@ -935,6 +971,11 @@ const UA_API = '/usage-analytics'
  */
 let uaSource: 'local' | 'hub' = 'local'
 let uaMachine = ''
+/** 设备筛选里的特殊档：服务端从远端拉的、还没归到任何机器上的项目。与服务端常量一致。 */
+const UNMACHINED = '__unmachined__'
+/** 服务端设备表 + 未归机计数，供顶栏下拉和卡片标签共用。 */
+let uaMachineList: Array<{ id: string; title: string }> = []
+let uaUnmachined = 0
 
 async function uaApi(path: string, init?: RequestInit): Promise<any> {
   const isRead = !init?.method || init.method === 'GET'
@@ -1317,28 +1358,11 @@ function renderUaOverview(host: HTMLElement): void {
   UA_METRICS.forEach((m) => trendMetric.appendChild(new Option(m.label, m.key)))
   const heatMetric = document.createElement('select')
   UA_METRICS.filter((m) => m.kind !== 'rate').forEach((m) => heatMetric.appendChild(new Option(m.label, m.key)))
-  // 数据源 + 设备：本机看自己，服务器可看全部设备或单独某一台
-  const source = document.createElement('select')
-  source.append(new Option('本机', 'local'), new Option('服务器', 'hub'))
-  source.value = uaSource
-  const device = document.createElement('select')
-  device.append(new Option('全部设备', ''))
-  device.value = uaMachine
-  device.style.display = uaSource === 'hub' ? '' : 'none'
+  // 数据源和设备是整个面板共用的，选择器只在顶栏那一套，这里不再重复摆
   const status = document.createElement('span')
   status.className = 'dsh-ua-muted'
-  toolbar.append('数据 ', source, ' ', device, ' 范围 ', range, ' 趋势粒度 ', bucket, ' 趋势口径 ', trendMetric, ' 热力口径 ', heatMetric, status)
+  toolbar.append('范围 ', range, ' 趋势粒度 ', bucket, ' 趋势口径 ', trendMetric, ' 热力口径 ', heatMetric, status)
   host.appendChild(toolbar)
-
-  async function fillDevices(): Promise<void> {
-    const list = await uaDevices()
-    device.textContent = ''
-    device.appendChild(new Option('全部设备', ''))
-    list.forEach((d) => device.appendChild(new Option(d.title, d.id)))
-    if (!list.some((d) => d.id === uaMachine)) uaMachine = ''
-    device.value = uaMachine
-    if (uaSource === 'hub' && list.length === 0) status.textContent = '尚未入网或服务端无设备'
-  }
 
   const kpis = document.createElement('div')
   kpis.className = 'dsh-ua-kpis'
@@ -1391,15 +1415,6 @@ function renderUaOverview(host: HTMLElement): void {
   bucket.onchange = refreshUa
   trendMetric.onchange = refreshUa
   heatMetric.onchange = refreshUa
-  source.onchange = () => {
-    uaSource = source.value === 'hub' ? 'hub' : 'local'
-    uaMachine = ''
-    device.style.display = uaSource === 'hub' ? '' : 'none'
-    if (uaSource === 'hub') void fillDevices().then(refreshUa)
-    else void refreshUa()
-  }
-  device.onchange = () => { uaMachine = device.value; void refreshUa() }
-  if (uaSource === 'hub') void fillDevices()
   void refreshUa()
 }
 
@@ -1895,10 +1910,8 @@ function buildOverlay(close: () => void): HTMLElement {
   let activeTab = 'all'
   let searchKeyword = ''
   let detailId: string | null = null
-  // 项目目录也要能切设备：本机 = 只看这台，服务器 = 看中枢上的全部/某台
-  let projSource: 'local' | 'hub' = 'local'
-  let projMachine = ''
-  let projMachines: Array<{ id: string; title: string }> = []
+  // 来源/设备是整个面板一套（uaSource / uaMachine），项目目录和用量面板共用，
+  // 顶栏那组下拉是唯一入口——两处各摆一套会打架。
   let timelineFilter = 'all' // 全部 / git / session / manual
 
   // ─── 导航栏 ───
@@ -1913,11 +1926,13 @@ function buildOverlay(close: () => void): HTMLElement {
       </div>
     </div>
     <div style="display:flex; align-items:center; gap:12px;">
-      <select class="dsh-ph-btn" id="sel-src" title="卷宗来源">
-        <option value="local">📍 本机</option>
-        <option value="hub">☁ 服务器</option>
-      </select>
-      <select class="dsh-ph-btn" id="sel-machine" style="display:none;" title="按设备筛选卷宗"><option value="">🖧 全部设备</option></select>
+      <span class="dsh-ph-scope">
+        <select class="dsh-ph-sel" id="sel-src" title="看本机的库还是中枢汇总库">
+          <option value="local">📍 本机</option>
+          <option value="hub">☁ 服务器</option>
+        </select>
+        <select class="dsh-ph-sel" id="sel-machine" style="display:none;" title="按设备筛选"><option value="">🖧 全部设备</option></select>
+      </span>
       <button class="dsh-ph-btn dsh-ph-btn-primary" id="btn-new"><span>＋</span> 签署立项</button>
       <button class="dsh-ph-btn" id="btn-archive"><span>↻</span> 同步最新进展</button>
       <button class="dsh-ph-btn dsh-ph-btn-icon dsh-ph-btn-close" id="btn-close" title="按 ESC 退出">✕</button>
@@ -1962,22 +1977,48 @@ function buildOverlay(close: () => void): HTMLElement {
   const selMachine = nav.querySelector('#sel-machine') as HTMLSelectElement
   const btnNew = nav.querySelector('#btn-new') as HTMLButtonElement
   function syncSourceUi(): void {
-    const hub = projSource === 'hub'
+    const hub = uaSource === 'hub'
+    selSrc.value = uaSource
     selMachine.style.display = hub ? '' : 'none'
     // 远端卷宗是别处推上来的，这里只读——立项/归档都只对本机有意义
     btnNew.disabled = hub
     btnArchive.disabled = hub
     root.classList.toggle('dsh-ph-readonly', hub)
   }
+  /** 按服务端返回的设备表重建下拉。未归机那批单列一档，不然它们没地方显示。 */
+  function fillMachineOptions(): void {
+    // 用量事件一律带设备码，没有「未归机」这回事；那一档只在项目视图给。
+    const withUnmachined = !activeTab.startsWith('ua-') || activeTab === 'ua-projects'
+    selMachine.textContent = ''
+    selMachine.appendChild(new Option('🖧 全部设备', ''))
+    for (const m of uaMachineList) selMachine.appendChild(new Option(`🖥 ${m.title || m.id}`, m.id))
+    if (withUnmachined && uaUnmachined > 0) selMachine.appendChild(new Option(`🌿 服务端 Git · 未归机 ${uaUnmachined}`, UNMACHINED))
+    const valid = uaMachine === ''
+      || (uaMachine === UNMACHINED && withUnmachined)
+      || uaMachineList.some((m) => m.id === uaMachine)
+    if (!valid) uaMachine = ''
+    selMachine.value = uaMachine
+  }
+  /** 从服务端要一次设备表 + 未归机计数，填好顶栏下拉。只在服务器视角下有意义。 */
+  async function loadScope(): Promise<void> {
+    if (uaSource !== 'hub') return
+    uaMachineList = await uaDevices()
+    try {
+      const r = await fetch(`${API}/hub/proxy?path=${encodeURIComponent('/api/state')}`)
+      const payload = await r.json()
+      uaUnmachined = Number(payload?.upstream?.unmachinedCount ?? 0)
+    } catch { uaUnmachined = 0 }
+    fillMachineOptions()
+  }
   selSrc.onchange = () => {
-    projSource = selSrc.value === 'hub' ? 'hub' : 'local'
-    projMachine = ''
+    uaSource = selSrc.value === 'hub' ? 'hub' : 'local'
+    uaMachine = ''
     detailId = null
     syncSourceUi()
-    void refresh()
+    void loadScope().then(() => refresh())
   }
   selMachine.onchange = () => {
-    projMachine = selMachine.value
+    uaMachine = selMachine.value
     detailId = null
     void refresh()
   }
@@ -2244,7 +2285,7 @@ function buildOverlay(close: () => void): HTMLElement {
     for (const p of list) {
       const cfg = STATUS_CONFIG[p.status] || STATUS_CONFIG.idea
       const boundWs = workspaces.filter((w) => (p.workspaces ?? []).includes(w.id))
-      const onMachines = (p.machines ?? []).map((id) => projMachines.find((m) => m.id === id)?.title || id)
+      const onMachines = (p.machines ?? []).map((id) => uaMachineList.find((m) => m.id === id)?.title || id)
       const card = document.createElement('div')
       card.className = 'dsh-ph-card'
       card.onclick = () => {
@@ -2274,7 +2315,7 @@ function buildOverlay(close: () => void): HTMLElement {
           </div>
           <div class="dsh-ph-card-foot">
             <div class="dsh-ph-ws-chips">
-              ${projSource === 'hub'
+              ${uaSource === 'hub'
                 ? (onMachines.length
                     ? onMachines.map((t) => `<span class="dsh-ph-ws-chip-sm" title="${esc(p.localPath || '')}">${p.origin === 'device' ? '🖥' : '🌿'} ${esc(t)}</span>`).join('')
                     : '<span style="color:#6f7c99;">服务端 Git 卷宗</span>')
@@ -2820,10 +2861,12 @@ function buildOverlay(close: () => void): HTMLElement {
     if (detailId) {
       renderDetail()
     } else if (activeTab.startsWith('ua-')) {
+      if (uaSource === 'hub') fillMachineOptions()
       renderUsage()
     } else if (activeTab === 'inbox') {
       renderInbox()
     } else {
+      if (uaSource === 'hub') fillMachineOptions()
       renderGrid()
     }
   }
@@ -2833,20 +2876,17 @@ function buildOverlay(close: () => void): HTMLElement {
     try {
       let st: any
       let ws: any
-      if (projSource === 'hub') {
+      if (uaSource === 'hub') {
         const qs = new URLSearchParams({ path: '/api/state' })
-        if (projMachine) qs.set('machine', projMachine)
+        if (uaMachine) qs.set('machine', uaMachine)
         const r = await fetch(`${API}/hub/proxy?${qs.toString()}`)
         const payload = await r.json()
         if (!payload?.ok) throw new Error(payload?.error || '读取中枢失败')
         st = payload.upstream ?? {}
         ws = { workspaces: [] } // 远端没有本机工作区的概念
-        projMachines = st.machines ?? []
-        // 设备下拉按服务端返回的表重建，吊销/下线的机器不会留幽灵项
-        selMachine.innerHTML = ''
-        selMachine.appendChild(new Option('🖧 全部设备', ''))
-        for (const m of projMachines) selMachine.appendChild(new Option(`🖥 ${m.title || m.id}`, m.id))
-        selMachine.value = projMachines.some((m) => m.id === projMachine) ? projMachine : (projMachine = '')
+        uaMachineList = (st.machines ?? []).map((m: any) => ({ id: m.id, title: m.title || m.id }))
+        uaUnmachined = Number(st.unmachinedCount ?? 0)
+        fillMachineOptions() // 吊销/下线的机器不会留幽灵项
       } else {
         ;[st, ws] = await Promise.all([api('/state'), api('/workspaces')])
       }

@@ -1685,7 +1685,8 @@ export function buildOverlay(close?: () => void): HTMLElement {
   }
   let workspaces: Workspace[] = []
   let machines: Array<{ id: string; title: string }> = []
-  let machineFilter = '' // 空 = 全部设备汇总
+  let unmachined = 0 // 服务端从远端拉的、还没落到任何机器上的卷宗数
+  let machineFilter = '' // 空 = 全部设备（= 各台相加，不含未归机那批）
   let activeTab = 'all'
   let searchKeyword = ''
   let detailId: string | null = null
@@ -2599,11 +2600,17 @@ export function buildOverlay(close?: () => void): HTMLElement {
       }
       workspaces = ws.workspaces ?? []
       machines = st.machines ?? []
-      // 下拉每次按服务端返回的设备表重建，机器下线/吊销后不会留幽灵选项
+      unmachined = Number(st.unmachinedCount ?? 0)
+      // 下拉每次按服务端返回的设备表重建，机器下线/吊销后不会留幽灵选项。
+      // 「全部设备」严格等于各台相加，所以未归机那批必须单列一档，否则它们没地方看。
       selMachine.innerHTML = ''
       selMachine.appendChild(new Option('🖧 全部设备', ''))
       for (const m of machines) selMachine.appendChild(new Option(`🖥 ${m.title || m.id}`, m.id))
-      selMachine.value = machines.some((m) => m.id === machineFilter) ? machineFilter : (machineFilter = '')
+      if (unmachined > 0) selMachine.appendChild(new Option(`🌿 服务端 Git · 未归机 ${unmachined}`, '__unmachined__'))
+      const ok = machineFilter === ''
+        || (machineFilter === '__unmachined__' && unmachined > 0)
+        || machines.some((m) => m.id === machineFilter)
+      selMachine.value = ok ? machineFilter : (machineFilter = '')
       render()
     } catch (e: any) {
       content.innerHTML = `
