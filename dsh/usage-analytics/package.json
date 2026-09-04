@@ -1,0 +1,27 @@
+{
+  "name": "@dsh-external/dsh-usage-analytics",
+  "version": "0.1.0",
+  "description": "DSH usage analytics host (host-only; UI lives in @dsh-external/dsh-project-hub)",
+  "private": true,
+  "type": "module",
+  "main": "./lib/index.js",
+  "exports": {
+    ".": "./lib/index.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "lib",
+    "cordis.patch.yml",
+    "README.md"
+  ],
+  "license": "MIT",
+  "scripts": {
+    "build": "bash scripts/build.sh",
+    "typecheck": "node --check lib/index.js"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}

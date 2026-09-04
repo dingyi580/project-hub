@@ -1,0 +1,4 @@
+# Standalone usage analytics plugin. It uses only official DSH host services.
+- insert:
+    - id: usage-analytics
+      name: "@dsh-external/dsh-usage-analytics"
