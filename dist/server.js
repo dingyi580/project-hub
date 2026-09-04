@@ -1,5 +1,5 @@
 import { createServer } from "node:http";
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { randomBytes, scryptSync, timingSafeEqual } from "node:crypto";
 //#region server/config.ts
@@ -12,6 +12,7 @@ function loadConfig(env = process.env) {
 		port: int(env.PORT, 8787, 1, 65535),
 		dataDir: env.DATA_DIR || join(process.cwd(), "data"),
 		webDir: env.WEB_DIR || join(process.cwd(), "web"),
+		webVariantsDir: env.WEB_VARIANTS_DIR || join(process.cwd(), "web-variants"),
 		authUser: (env.AUTH_USER || "admin").trim(),
 		authPassword: env.AUTH_PASSWORD || null,
 		sessionTtlHours: int(env.SESSION_TTL_HOURS, 168, 1, 8760),
@@ -23,6 +24,7 @@ function loadConfig(env = process.env) {
 		giteeToken: (env.GITEE_TOKEN || "").trim(),
 		giteeApi: (env.GITEE_API || "https://gitee.com/api/v5").replace(/\/+$/, ""),
 		autoImportGitee: env.AUTO_IMPORT_GITEE === "true",
+		autoImportGithub: env.AUTO_IMPORT_GITHUB === "true",
 		githubToken: (env.GITHUB_TOKEN || "").trim(),
 		githubApi: (env.GITHUB_API || "https://api.github.com").replace(/\/+$/, "")
 	};
@@ -222,6 +224,7 @@ function openStore(dataDir) {
 const SCRYPT_KEYLEN = 64;
 const LOCK_FAILS = 8;
 const LOCK_MS = 6e5;
+const USERNAME_RE = /^[a-zA-Z0-9_-]{2,32}$/;
 function hashPassword(password, saltHex) {
 	return scryptSync(password, Buffer.from(saltHex, "hex"), SCRYPT_KEYLEN).toString("hex");
 }
@@ -244,7 +247,7 @@ function writeJsonAtomic(file, value) {
 var Auth = class {
 	username;
 	credFile;
-	cred;
+	users = /* @__PURE__ */ new Map();
 	sessionsFile;
 	sessions = /* @__PURE__ */ new Map();
 	ttlMs;
@@ -254,82 +257,150 @@ var Auth = class {
 		this.sessionsFile = join(dataDir, "sessions.json");
 		this.ttlMs = ttlMs;
 		mkdirSync(dataDir, { recursive: true });
-		const existing = readJson(this.credFile);
-		if (existing && existing.username && existing.salt && existing.hash) {
-			this.cred = existing;
-			this.username = this.cred.username;
-		} else {
+		if (existsSync(this.credFile)) {
+			const raw = readJson(this.credFile);
+			if (raw?.version === 2 && Array.isArray(raw.users)) {
+				for (const u of raw.users) if (u?.username && u.salt && u.hash) this.users.set(String(u.username), {
+					username: String(u.username),
+					salt: String(u.salt),
+					hash: String(u.hash),
+					role: u.role === "viewer" ? "viewer" : "admin",
+					updatedAt: String(u.updatedAt ?? (/* @__PURE__ */ new Date()).toISOString())
+				});
+			} else if (raw?.username && raw.salt && raw.hash) {
+				this.users.set(String(raw.username), {
+					username: String(raw.username),
+					salt: String(raw.salt),
+					hash: String(raw.hash),
+					role: "admin",
+					updatedAt: (/* @__PURE__ */ new Date()).toISOString()
+				});
+				this.persist();
+			}
+		}
+		if (this.users.size === 0) {
 			const password = initialPassword && initialPassword.length >= 6 ? initialPassword : randomHex(8);
-			this.cred = {
-				username,
-				salt: randomHex(16),
-				hash: "",
-				updatedAt: (/* @__PURE__ */ new Date()).toISOString()
-			};
-			this.cred.hash = hashPassword(password, this.cred.salt);
-			writeJsonAtomic(this.credFile, this.cred);
-			this.username = this.cred.username;
+			this.upsertUser(username, password, "admin");
 			if (!initialPassword) {
-				console.warn(`[auth] 已生成初始账号。用户名: ${this.cred.username}  初始密码: ${password}`);
+				console.warn(`[auth] 已生成初始账号。用户名: ${username}  初始密码: ${password}`);
 				console.warn("[auth] 请登录后在面板中修改密码。此密码不会再次显示。");
 			}
 		}
+		const admin = [...this.users.values()].find((u) => u.role === "admin");
+		this.username = admin?.username ?? username;
 		this.loadSessions();
 	}
-	/** 首次启动且未配置 AUTH_PASSWORD 时，用于判断是否要提示随机密码。 */
-	static needsInitialPassword(dataDir) {
-		return !existsSync(join(dataDir, "auth.json"));
+	persist() {
+		writeJsonAtomic(this.credFile, {
+			version: 2,
+			users: [...this.users.values()]
+		});
 	}
 	loadSessions() {
 		const raw = readJson(this.sessionsFile);
+		if (!raw) return;
 		const now = Date.now();
-		if (raw) {
-			for (const [token, exp] of Object.entries(raw)) if (typeof exp === "number" && exp > now) this.sessions.set(token, exp);
-		}
+		for (const [token, v] of Object.entries(raw)) if (v && typeof v === "object" && typeof v.user === "string") {
+			const s = v;
+			if (typeof s.exp === "number" && s.exp > now && this.users.has(s.user)) this.sessions.set(token, {
+				user: s.user,
+				exp: s.exp
+			});
+		} else if (typeof v === "number" && v > now && this.username) this.sessions.set(token, {
+			user: this.username,
+			exp: v
+		});
 	}
 	persistSessions() {
 		writeJsonAtomic(this.sessionsFile, Object.fromEntries(this.sessions));
 	}
 	verify(username, password) {
-		const uOk = username.trim() === this.cred.username;
-		const expect = Buffer.from(this.cred.hash, "hex");
-		const got = Buffer.from(hashPassword(password, this.cred.salt), "hex");
-		const pOk = expect.length === got.length && timingSafeEqual(expect, got);
-		return uOk && pOk;
+		const u = this.users.get(username.trim());
+		if (!u) return null;
+		const expect = Buffer.from(u.hash, "hex");
+		const got = Buffer.from(hashPassword(password, u.salt), "hex");
+		return expect.length === got.length && timingSafeEqual(expect, got) ? u : null;
 	}
-	changePassword(oldPassword, newPassword) {
-		if (!this.verify(this.cred.username, oldPassword)) throw new Error("原密码不正确");
+	changePassword(username, oldPassword, newPassword) {
+		const u = this.users.get(username);
+		if (!u) throw new Error("账户不存在");
+		if (!this.verify(username, oldPassword)) throw new Error("原密码不正确");
 		if (typeof newPassword !== "string" || newPassword.length < 6) throw new Error("新密码至少 6 位");
-		this.cred.salt = randomHex(16);
-		this.cred.hash = hashPassword(newPassword, this.cred.salt);
-		this.cred.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
-		writeJsonAtomic(this.credFile, this.cred);
+		u.salt = randomHex(16);
+		u.hash = hashPassword(newPassword, u.salt);
+		u.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+		this.persist();
 	}
-	createSession() {
+	/** 新建/更新账户（仅 admin 调用）。 */
+	upsertUser(username, password, role) {
+		const name = String(username ?? "").trim();
+		if (!USERNAME_RE.test(name)) throw new Error("用户名只能是 2-32 位字母/数字/下划线/短横线");
+		if (typeof password !== "string" || password.length < 6) throw new Error("密码至少 6 位");
+		const existing = this.users.get(name);
+		const u = {
+			username: name,
+			salt: randomHex(16),
+			hash: "",
+			role: role === "viewer" ? "viewer" : "admin",
+			updatedAt: (/* @__PURE__ */ new Date()).toISOString()
+		};
+		u.hash = hashPassword(password, u.salt);
+		this.users.set(name, u);
+		this.persist();
+		if (existing && existing.role !== u.role) {
+			for (const [t, s] of this.sessions) if (s.user === name) this.sessions.delete(t);
+			this.persistSessions();
+		}
+		return u;
+	}
+	deleteUser(username) {
+		const u = this.users.get(username);
+		if (!u) throw new Error("账户不存在");
+		if (u.role === "admin" && [...this.users.values()].filter((x) => x.role === "admin").length <= 1) throw new Error("不能删除最后一个管理员");
+		this.users.delete(username);
+		for (const [t, s] of this.sessions) if (s.user === username) this.sessions.delete(t);
+		this.persist();
+	}
+	listUsers() {
+		return [...this.users.values()].map((u) => ({
+			username: u.username,
+			role: u.role,
+			updatedAt: u.updatedAt
+		}));
+	}
+	createSession(username) {
 		const token = randomBytes(32).toString("base64url");
-		this.sessions.set(token, Date.now() + this.ttlMs);
+		this.sessions.set(token, {
+			user: username,
+			exp: Date.now() + this.ttlMs
+		});
 		this.persistSessions();
 		return {
 			token,
 			maxAge: Math.floor(this.ttlMs / 1e3)
 		};
 	}
-	/** 校验会话；剩余不足半程时顺手续期（滑动过期）。 */
+	/** 校验会话；剩余不足半程时顺绪续期（滑动过期）。 */
 	checkSession(token) {
-		if (!token) return false;
-		const exp = this.sessions.get(token);
-		if (exp === void 0) return false;
+		if (!token) return null;
+		const s = this.sessions.get(token);
+		if (!s) return null;
 		const now = Date.now();
-		if (exp <= now) {
+		if (s.exp <= now) {
 			this.sessions.delete(token);
 			this.persistSessions();
-			return false;
+			return null;
 		}
-		if (exp - now < this.ttlMs / 2) {
-			this.sessions.set(token, now + this.ttlMs);
+		if (s.exp - now < this.ttlMs / 2) {
+			s.exp = now + this.ttlMs;
 			this.persistSessions();
 		}
-		return true;
+		const u = this.users.get(s.user);
+		if (!u) return null;
+		return {
+			username: u.username,
+			role: u.role
+		};
 	}
 	dropSession(token) {
 		if (!token) return;
@@ -592,6 +663,22 @@ function createGiteeProvider(token, apiBase) {
 			}
 			return out;
 		},
+		async listPulls(ref) {
+			const list = await fetchJson(`${apiBase}/repos/${ref.owner}/${ref.repo}/pulls?state=open&sort=updated&direction=desc&per_page=20`, headers);
+			if (!Array.isArray(list)) return [];
+			return list.map((p) => ({
+				provider: "gitee",
+				fullName: repoFullName(ref),
+				number: Number(p?.number) || 0,
+				title: String(p?.title ?? ""),
+				author: String(p?.user?.login ?? ""),
+				branch: String(p?.head?.ref ?? ""),
+				createdAt: String(p?.created_at ?? ""),
+				updatedAt: String(p?.updated_at ?? ""),
+				draft: Boolean(p?.draft),
+				url: String(p?.html_url ?? `https://gitee.com/${ref.owner}/${ref.repo}/pulls/${p?.number ?? ""}`)
+			}));
+		},
 		async listCommits(ref, sinceIso) {
 			const out = [];
 			for (let page = 1; page <= PAGE_CAP$1; page++) {
@@ -686,6 +773,44 @@ function createGithubProvider(token, apiBase) {
 		kind: "github",
 		label: "GitHub",
 		configured: Boolean(token),
+		async listOwnedRepos() {
+			const out = [];
+			for (let page = 1; page <= PAGE_CAP; page++) {
+				const batch = await fetchJson(`${apiBase}/user/repos?visibility=all&affiliation=owner&sort=updated&direction=desc&page=${page}&per_page=100`, headers);
+				if (!Array.isArray(batch) || batch.length === 0) break;
+				for (const r of batch) {
+					const owner = String(r?.owner?.login || "");
+					const repo = String(r?.name || "");
+					if (!owner || !repo) continue;
+					out.push({
+						owner,
+						repo,
+						name: repo,
+						description: r?.description ? String(r.description).slice(0, 300) : void 0,
+						updatedAt: r?.updated_at ? String(r.updated_at) : void 0,
+						isFork: Boolean(r?.fork)
+					});
+				}
+				if (batch.length < 100) break;
+			}
+			return out;
+		},
+		async listPulls(ref) {
+			const list = await fetchJson(`${apiBase}/repos/${ref.owner}/${ref.repo}/pulls?state=open&sort=updated&direction=desc&per_page=20`, headers);
+			if (!Array.isArray(list)) return [];
+			return list.map((p) => ({
+				provider: "github",
+				fullName: repoFullName(ref),
+				number: Number(p?.number) || 0,
+				title: String(p?.title ?? ""),
+				author: String(p?.user?.login ?? ""),
+				branch: String(p?.head?.ref ?? ""),
+				createdAt: String(p?.created_at ?? ""),
+				updatedAt: String(p?.updated_at ?? ""),
+				draft: Boolean(p?.draft),
+				url: String(p?.html_url ?? `https://github.com/${ref.owner}/${ref.repo}/pull/${p?.number ?? ""}`)
+			}));
+		},
 		async listCommits(ref, sinceIso) {
 			const out = [];
 			for (let page = 1; page <= PAGE_CAP; page++) {
@@ -777,8 +902,8 @@ const cfg = loadConfig();
 const store = openStore(cfg.dataDir);
 const auth = new Auth(cfg.dataDir, cfg.authUser, cfg.authPassword, cfg.sessionTtlHours * 3600 * 1e3);
 const providers = {
-	gitee: createGiteeProvider(cfg.giteeToken, cfg.giteeApi),
-	github: createGithubProvider(cfg.githubToken, cfg.githubApi)
+	gitee: cfg.giteeToken ? createGiteeProvider(cfg.giteeToken, cfg.giteeApi) : void 0,
+	github: cfg.githubToken ? createGithubProvider(cfg.githubToken, cfg.githubApi) : void 0
 };
 const syncer = createSyncer(cfg, providers);
 function send(res, code, body, extraHeaders = {}) {
@@ -857,18 +982,117 @@ const MIME = {
 	".png": "image/png",
 	".webp": "image/webp"
 };
-function serveStatic(req, res) {
-	if (req.method !== "GET") return false;
-	const path = (req.url ?? "/").split("?")[0];
-	let file = null;
-	if (path === "/" || path === "/index.html") file = "index.html";
-	else if (path === "/main.js") file = "main.js";
-	else if (path === "/favicon.svg") file = "favicon.svg";
-	else if (path === "/health" || path === "/api/health") {}
-	if (!file) return false;
-	const full = join(cfg.webDir, file);
-	if (!existsSync(full)) return false;
-	const ext = file.slice(file.lastIndexOf("."));
+function extractTitle(html) {
+	return (html.match(/<title>([^<]+)<\/title>/i)?.[1] ?? "").trim().split("·")[0].trim() || "未命名";
+}
+function listVariants(rootDir) {
+	try {
+		return readdirSync(rootDir, { withFileTypes: true }).filter((e) => e.isDirectory() && /^[a-z0-9][a-z0-9-]*$/i.test(e.name)).filter((e) => existsSync(join(rootDir, e.name, "index.html"))).map((e) => {
+			const html = readFileSync(join(rootDir, e.name, "index.html"), "utf8");
+			return {
+				id: e.name.replace(/^ui-/, ""),
+				dir: e.name,
+				label: extractTitle(html)
+			};
+		});
+	} catch {
+		return [];
+	}
+}
+const uiVariants = listVariants(cfg.webVariantsDir);
+const defaultUiLabel = existsSync(join(cfg.webDir, "index.html")) ? extractTitle(readFileSync(join(cfg.webDir, "index.html"), "utf8")) : "默认";
+/** 浮空气泡切换器（注入到每个 UI 页面底部；样式带 phvs- 前缀，避免与宿主 UI 冲突）。 */
+function switcherWidget() {
+	return `<style id="phvs-style">
+.phvs-bubble{position:fixed;right:18px;bottom:18px;width:44px;height:44px;border-radius:50%;
+  background:rgba(22,28,48,0.42);border:1px solid rgba(255,255,255,0.35);backdrop-filter:blur(8px);
+  -webkit-backdrop-filter:blur(8px);color:#fff;font-size:19px;display:flex;align-items:center;justify-content:center;
+  cursor:pointer;z-index:2147483000;opacity:.42;transition:opacity .25s,transform .25s;user-select:none;
+  box-shadow:0 4px 18px rgba(0,0,0,0.35);font-family:system-ui,sans-serif}
+.phvs-bubble:hover{opacity:1;transform:translateY(-2px)}
+.phvs-badge{position:absolute;top:-4px;right:-4px;min-width:18px;height:18px;border-radius:9px;
+  background:#e5484d;color:#fff;font-size:11px;font-weight:700;display:none;align-items:center;
+  justify-content:center;padding:0 5px;box-shadow:0 2px 6px rgba(0,0,0,0.4)}
+.phvs-badge.on{display:flex}
+.phvs-menu{position:fixed;right:18px;bottom:72px;min-width:210px;max-width:340px;max-height:min(480px,64vh);overflow:auto;
+  background:rgba(14,19,38,0.88);backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);
+  border:1px solid rgba(255,255,255,0.22);border-radius:12px;padding:6px;z-index:2147483000;
+  box-shadow:0 12px 40px rgba(0,0,0,0.5);display:none;font-family:system-ui,sans-serif}
+.phvs-menu.open{display:block}
+.phvs-menu .phvs-item{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 12px;
+  border-radius:8px;color:#dfe6f5;font-size:13px;cursor:pointer;white-space:nowrap}
+.phvs-menu .phvs-item:hover{background:rgba(255,255,255,0.10)}
+.phvs-menu .phvs-item.on{color:#f2d492;background:rgba(242,212,146,0.12);font-weight:600}
+.phvs-menu .phvs-cap{padding:8px 12px 4px;font-size:10px;letter-spacing:.14em;color:#8d99bb}
+.phvs-pr{display:block;padding:8px 12px;border-radius:8px;color:#dfe6f5;text-decoration:none}
+.phvs-pr:hover{background:rgba(255,255,255,0.10)}
+.phvs-pr .t{font-size:12.5px;line-height:1.45;white-space:normal}
+.phvs-pr .m{font-size:10.5px;color:#8d99bb;margin-top:3px;display:flex;gap:8px;flex-wrap:wrap}
+.phvs-div{height:1px;background:rgba(255,255,255,0.10);margin:6px 4px}
+</style>
+<script id="phvs-script">(function(){
+  var b=document.createElement('div');b.className='phvs-bubble';b.title='界面切换 / 待审拉取请求';b.textContent='◈';
+  var badge=document.createElement('span');badge.className='phvs-badge';b.appendChild(badge);
+  var m=document.createElement('div');m.className='phvs-menu';
+  var uis=[],pulls=[];
+  function path(){return location.pathname.replace(/\\/$/,'')}
+  function esc(s){return String(s).replace(/</g,'&lt;')}
+  function ago(iso){var s=(Date.now()-Date.parse(iso))/1000;if(s<3600)return Math.max(1,s/60|0)+' 分钟前';if(s<86400)return (s/3600|0)+' 小时前';return (s/86400|0)+' 天前'}
+  function render(){
+    var html='';
+    if(pulls.length){
+      html+='<div class="phvs-cap">待审拉取请求 · PULL REQUESTS ('+pulls.length+')</div>';
+      pulls.slice(0,15).forEach(function(p){
+        html+='<a class="phvs-pr" href="'+esc(p.url)+'" target="_blank" rel="noreferrer">'
+          +'<div class="t">'+(p.draft?'[草稿] ':'')+esc(p.fullName)+' #'+p.number+' · '+esc(p.title)+'</div>'
+          +'<div class="m"><span>'+esc(p.provider==='github'?'GitHub':'Gitee')+'</span><span>⑂ '+esc(p.branch)+'</span><span>@'+esc(p.author)+'</span><span>'+ago(p.updatedAt)+'</span></div></a>';
+      });
+      if(pulls.length>15)html+='<div class="phvs-cap">…另有 '+(pulls.length-15)+' 条</div>';
+      html+='<div class="phvs-div"></div>';
+    }
+    html+='<div class="phvs-cap">界面 · UI SKINS</div>';
+    var cur=path();
+    uis.forEach(function(u){
+      var on=cur===u.path.replace(/\\/$/,'');
+      html+='<div class="phvs-item'+(on?' on':'')+'" data-p="'+u.path+'"><span>'+esc(u.label)+'</span><span style="opacity:.45;font-size:11px">'+(u.path==='/'?'默认':u.path)+'</span></div>';
+    });
+    m.innerHTML=html;
+    m.querySelectorAll('.phvs-item').forEach(function(i){i.onclick=function(){location.href=i.getAttribute('data-p')}});
+    badge.textContent=pulls.length>99?'99+':String(pulls.length);
+    badge.classList.toggle('on',pulls.length>0);
+  }
+  fetch('/api/uis').then(function(r){return r.json()}).then(function(d){uis=d.uis||[];render()}).catch(function(){});
+  function loadPulls(){fetch('/api/pulls').then(function(r){if(!r.ok)throw 0;return r.json()}).then(function(d){pulls=d.pulls||[];render()}).catch(function(){pulls=[];render()})}
+  loadPulls();
+  b.onclick=function(e){e.stopPropagation();m.classList.toggle('open');loadPulls()};
+  document.addEventListener('click',function(){m.classList.remove('open')});
+  m.onclick=function(e){e.stopPropagation()};
+  // 挂在 documentElement 上：宿主 UI 若重写 body.innerHTML（登录流程常见）也冲不掉
+  function boot(){document.documentElement.appendChild(b);document.documentElement.appendChild(m)}
+  if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',boot);else boot();
+})();<\/script>`;
+}
+/** 绝对引用改写到 variant 前缀下，并注入气泡。 */
+function serveUiHtml(fullPath, prefix, res) {
+	let html = readFileSync(fullPath, "utf8");
+	if (prefix) html = html.replace(/(src|href)=(["'])\/main\.js\2/gi, `$1=$2${prefix}/main.js$2`).replace(/(src|href)=(["'])\/favicon\.svg\2/gi, `$1=$2${prefix}/favicon.svg$2`);
+	const rawTitle = html.match(/<title>([^<]*)<\/title>/i)?.[1] ?? "";
+	const theme = rawTitle.split("·")[0].trim();
+	if (rawTitle) html = html.replace(/<title>[^<]*<\/title>/i, `<title>项目管理面板 · ${theme}</title>`);
+	html = html.replace(/<\/body>/i, () => switcherWidget() + "</body>");
+	if (!html.includes("phvs-bubble")) html += switcherWidget();
+	res.writeHead(200, {
+		"content-type": "text/html; charset=utf-8",
+		"cache-control": "no-cache",
+		"x-content-type-options": "nosniff",
+		"x-frame-options": "DENY",
+		"referrer-policy": "same-origin"
+	});
+	res.end(html);
+}
+function serveFile(fullPath, res) {
+	if (!existsSync(fullPath)) return false;
+	const ext = fullPath.slice(fullPath.lastIndexOf("."));
 	res.writeHead(200, {
 		"content-type": MIME[ext] || "application/octet-stream",
 		"cache-control": "no-cache",
@@ -876,8 +1100,58 @@ function serveStatic(req, res) {
 		"x-frame-options": "DENY",
 		"referrer-policy": "same-origin"
 	});
-	res.end(readFileSync(full));
+	res.end(readFileSync(fullPath));
 	return true;
+}
+function serveStatic(req, res) {
+	if (req.method !== "GET") return false;
+	const path = decodeURIComponent((req.url ?? "/").split("?")[0]);
+	const vm = path.match(/^\/ui\/([a-z0-9-]+)(\/(?:index\.html|main\.js|favicon\.svg)?)?\/?$/i);
+	if (vm) {
+		const v = uiVariants.find((x) => x.id === vm[1]);
+		if (!v) return false;
+		const base = join(cfg.webVariantsDir, v.dir);
+		const sub = (vm[2] || "/").replace(/^\//, "");
+		if (sub === "" || sub === "index.html") {
+			serveUiHtml(join(base, "index.html"), `/ui/${v.id}`, res);
+			return true;
+		}
+		return serveFile(join(base, sub), res);
+	}
+	if (path === "/" || path === "/index.html") {
+		if (!existsSync(join(cfg.webDir, "index.html"))) return false;
+		serveUiHtml(join(cfg.webDir, "index.html"), "", res);
+		return true;
+	}
+	if (path === "/main.js" || path === "/favicon.svg") return serveFile(join(cfg.webDir, path.slice(1)), res);
+	return false;
+}
+const repoSummaryCache = /* @__PURE__ */ new Map();
+const SUMMARY_TTL_OK = 6e5;
+const SUMMARY_TTL_ERR = 9e4;
+async function getRepoSummaryCached(ref) {
+	const key = `${ref.provider}:${ref.owner}/${ref.repo}`;
+	const hit = repoSummaryCache.get(key);
+	const ttl = hit && hit.data?.ok ? SUMMARY_TTL_OK : SUMMARY_TTL_ERR;
+	if (hit && Date.now() - hit.at < ttl) return hit.data;
+	const provider = providers[ref.provider];
+	let data;
+	if (!provider) data = {
+		provider: ref.provider,
+		fullName: `${ref.owner}/${ref.repo}`,
+		ok: false,
+		error: "该来源未启用"
+	};
+	else data = await provider.getRepoSummary(ref);
+	repoSummaryCache.set(key, {
+		at: Date.now(),
+		data
+	});
+	if (!data.ok && hit?.data?.ok) return {
+		...hit.data,
+		stale: true
+	};
+	return data;
 }
 async function syncProject(p, opts = {}) {
 	const known = store.knownHashes(p.id);
@@ -894,25 +1168,25 @@ async function syncProject(p, opts = {}) {
 	};
 }
 /**
-* 自动立项：把 Gitee 账号下尚未绑定到任何项目的非 fork 仓库导入为项目。
+* 自动立项：把 Gitee / GitHub 账号下尚未绑定到任何项目的非 fork 仓库导入为项目。
 * 用户主动解绑/销毁过的仓库在 meta.importSkip 里，不再复活。
 */
-async function importMissingGitee() {
-	const provider = providers.gitee;
-	if (!cfg.autoImportGitee || !provider?.configured || !provider.listOwnedRepos) return [];
+async function importMissing(kind) {
+	const provider = providers[kind];
+	if (!(kind === "gitee" ? cfg.autoImportGitee : cfg.autoImportGithub) || !provider?.configured || !provider.listOwnedRepos) return [];
 	let owned;
 	try {
 		owned = await provider.listOwnedRepos();
 	} catch (e) {
-		console.warn("[import] Gitee 仓库枚举失败:", e instanceof Error ? e.message : e);
+		console.warn(`[import] ${kind} 仓库枚举失败:`, e instanceof Error ? e.message : e);
 		return [];
 	}
 	const bound = new Set(store.all().flatMap((p) => p.repos.map(serializeRepo)));
 	const skip = new Set(store.meta().importSkip ?? []);
 	const created = [];
 	for (const r of owned) {
-		if (r.isFork) continue;
-		const key = `gitee:${r.owner}/${r.repo}`;
+		if (r.isFork && kind === "gitee") continue;
+		const key = `${kind}:${r.owner}/${r.repo}`;
 		if (bound.has(key) || skip.has(key)) continue;
 		const p = store.create({
 			name: r.name || r.repo,
@@ -922,11 +1196,42 @@ async function importMissingGitee() {
 		});
 		created.push(`${p.id} ${p.name} (${r.owner}/${r.repo})`);
 	}
-	if (created.length > 0) console.log("[import] 自 Gitee 自动立项 " + created.length + " 个: " + created.join("、"));
+	if (created.length > 0) console.log(`[import] 自 ${provider.label} 自动立项 ${created.length} 个: ` + created.join("、"));
 	return created;
 }
+const pullsCache = /* @__PURE__ */ new Map();
+const PULLS_TTL = 3e5;
+const PULLS_TTL_ERR = 9e4;
+async function pullsForRef(ref) {
+	const key = `${ref.provider}:${ref.owner}/${ref.repo}`;
+	const isErr = (d) => d.length === 1 && d[0]?.err === true;
+	const hit = pullsCache.get(key);
+	if (hit && Date.now() - hit.at < (isErr(hit.data) ? PULLS_TTL_ERR : PULLS_TTL)) return hit.data;
+	const provider = providers[ref.provider];
+	let data = [];
+	if (provider?.listPulls) try {
+		data = await provider.listPulls(ref);
+	} catch (e) {
+		data = [{
+			err: true,
+			fullName: repoFullName(ref),
+			provider: ref.provider,
+			error: e instanceof Error ? e.message : String(e)
+		}];
+	}
+	pullsCache.set(key, {
+		at: Date.now(),
+		data
+	});
+	return data;
+}
+async function pullsForRefs(refs) {
+	const unique = /* @__PURE__ */ new Map();
+	for (const r of refs) unique.set(serializeRepo(r), r);
+	return (await Promise.all([...unique.values()].map((r) => pullsForRef(r)))).flat().filter((x) => !x.err).sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
+}
 async function syncAllProjects(opts = {}) {
-	const imported = await importMissingGitee();
+	const imported = [...await importMissing("gitee"), ...await importMissing("github")];
 	const reports = [];
 	for (const p of store.all()) {
 		if (p.repos.length === 0) continue;
@@ -986,6 +1291,13 @@ async function handleApi(req, res) {
 			github: providers.github?.configured ?? false
 		}
 	});
+	if (method === "GET" && path === "/uis") return ok(res, { uis: [{
+		label: defaultUiLabel,
+		path: "/"
+	}, ...uiVariants.map((v) => ({
+		label: v.label,
+		path: `/ui/${v.id}/`
+	}))] });
 	if (method === "POST" && path === "/auth/login") {
 		const key = clientKey(req);
 		const locked = auth.lockRemaining(key);
@@ -994,32 +1306,64 @@ async function handleApi(req, res) {
 			error: `尝试过于频繁，请 ${Math.ceil(locked / 6e4)} 分钟后再试`
 		}, { "retry-after": String(Math.ceil(locked / 1e3)) });
 		const body = await readBody(req);
-		const user = String(body.username ?? "");
-		const pass = String(body.password ?? "");
-		const good = auth.verify(user, pass);
-		auth.recordLoginResult(key, good);
-		if (!good) return fail(res, 401, "用户名或密码不正确");
-		const { token, maxAge } = auth.createSession();
-		return ok(res, { username: user }, { "set-cookie": sessionCookie(token, maxAge) });
+		const u = auth.verify(String(body.username ?? ""), String(body.password ?? ""));
+		auth.recordLoginResult(key, Boolean(u));
+		if (!u) return fail(res, 401, "用户名或密码不正确");
+		const { token, maxAge } = auth.createSession(u.username);
+		return ok(res, {
+			username: u.username,
+			role: u.role
+		}, { "set-cookie": sessionCookie(token, maxAge) });
 	}
-	if (!auth.checkSession(readCookie(req, COOKIE_NAME))) return send(res, 401, {
+	const session = auth.checkSession(readCookie(req, COOKIE_NAME));
+	if (!session) return send(res, 401, {
 		ok: false,
 		error: "未登录或会话已过期"
 	});
+	const isAdmin = session.role === "admin";
+	if (!isAdmin && method === "POST" && path !== "/auth/logout" && path !== "/auth/password") return fail(res, 403, "临时账户为只读，仅可浏览");
 	if (method === "POST" && path === "/auth/logout") {
 		auth.dropSession(readCookie(req, COOKIE_NAME));
 		return ok(res, {}, { "set-cookie": clearCookie });
 	}
-	if (method === "GET" && path === "/auth/me") return ok(res, { username: auth.username });
+	if (method === "GET" && path === "/auth/me") return ok(res, {
+		username: session.username,
+		role: session.role
+	});
 	if (method === "POST" && path === "/auth/password") {
 		const body = await readBody(req);
-		auth.changePassword(String(body.oldPassword ?? ""), String(body.newPassword ?? ""));
+		auth.changePassword(session.username, String(body.oldPassword ?? ""), String(body.newPassword ?? ""));
+		return ok(res);
+	}
+	if (isAdmin && method === "GET" && path === "/users") return ok(res, { users: auth.listUsers() });
+	if (isAdmin && method === "POST" && path === "/users") {
+		const body = await readBody(req);
+		const u = auth.upsertUser(String(body.username ?? ""), String(body.password ?? ""), body.role === "viewer" ? "viewer" : "admin");
+		return ok(res, { user: {
+			username: u.username,
+			role: u.role
+		} });
+	}
+	if (isAdmin && method === "POST" && path === "/users/delete") {
+		const body = await readBody(req);
+		const name = String(body.username ?? "");
+		if (name === session.username) return fail(res, 400, "不能删除当前登录的账户");
+		auth.deleteUser(name);
 		return ok(res);
 	}
 	if (method === "GET" && path === "/state") return ok(res, {
 		projects: store.all(),
 		meta: store.meta()
 	});
+	if (method === "GET" && path === "/pulls") {
+		const refs = store.all().flatMap((p) => p.repos);
+		return ok(res, { pulls: await pullsForRefs(refs) });
+	}
+	if (method === "GET" && path === "/project/pulls") {
+		const id = String(url.searchParams.get("id") ?? "");
+		const p = store.find(id);
+		return ok(res, { pulls: await pullsForRefs(p.repos) });
+	}
 	if (method === "GET" && path === "/providers") return ok(res, { providers: {
 		gitee: {
 			label: "Gitee",
@@ -1050,9 +1394,9 @@ async function handleApi(req, res) {
 	if (method === "GET" && path === "/project/repos") {
 		const id = String(url.searchParams.get("id") ?? "");
 		const p = store.find(id);
-		const summaries = await Promise.all(p.repos.map((r) => providers[r.provider]?.getRepoSummary(r)));
+		const summaries = await Promise.all(p.repos.map((r) => getRepoSummaryCached(r)));
 		return ok(res, {
-			repos: summaries.filter(Boolean),
+			repos: summaries,
 			lastGitSyncAt: p.lastGitSyncAt ?? null
 		});
 	}
@@ -1114,8 +1458,8 @@ const server = createServer((req, res) => {
 server.listen(cfg.port, "0.0.0.0", () => {
 	console.log(`[project-hub] 已启动: http://0.0.0.0:${cfg.port}`);
 	console.log(`[project-hub] 数据目录: ${cfg.dataDir}`);
-	console.log(`[project-hub] Gitee 令牌: ${providers.gitee?.configured ? "已配置" : "未配置（公开仓库可用，限速）"}`);
-	console.log(`[project-hub] GitHub 令牌: ${providers.github?.configured ? "已配置" : "未配置（公开仓库可用，限速）"}`);
+	console.log(`[project-hub] Gitee 令牌: ${providers.gitee ? "已配置" : "未配置（Gitee 同步已禁用）"}`);
+	console.log(`[project-hub] GitHub 令牌: ${providers.github ? "已配置" : "未配置（GitHub 同步已禁用）"}`);
 	if (cfg.syncIntervalMin > 0) console.log(`[project-hub] 定时同步: 每 ${cfg.syncIntervalMin} 分钟`);
 	scheduleSync();
 });

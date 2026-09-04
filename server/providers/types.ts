@@ -35,6 +35,20 @@ export interface OwnedRepo {
   isFork: boolean
 }
 
+/** 一条开放中的拉取请求。 */
+export interface RepoPull {
+  provider: ProviderKind
+  fullName: string
+  number: number
+  title: string
+  author: string
+  branch: string // head 分支
+  createdAt: string
+  updatedAt: string
+  draft: boolean
+  url: string
+}
+
 export interface GitProvider {
   readonly kind: ProviderKind
   readonly label: string
@@ -42,6 +56,8 @@ export interface GitProvider {
   readonly configured: boolean
   /** 列出令牌持有者名下的仓库（分页拉全）；不支持自动导入的源不实现。 */
   listOwnedRepos?(): Promise<OwnedRepo[]>
+  /** 开放中的拉取请求（新→旧）；不支持 PR 的源不实现。 */
+  listPulls?(ref: RepoRef): Promise<RepoPull[]>
   /** 拉默认分支自 sinceIso 起的提交（新→旧）。 */
   listCommits(ref: RepoRef, sinceIso: string): Promise<RemoteCommitLite[]>
   /** 提交的文件统计；拿不到返回 null（列表照常入库，只是没有 +x/-y）。 */

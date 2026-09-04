@@ -5,6 +5,8 @@ export interface Config {
   port: number
   dataDir: string
   webDir: string
+  /** 多 UI 目录：每格一个子目录（index.html + main.js），挂在 /ui/<id>/。 */
+  webVariantsDir: string
   authUser: string
   /** 仅在首次生成凭据时使用；不设则随机生成并打印到日志。 */
   authPassword: string | null
@@ -20,6 +22,8 @@ export interface Config {
   giteeApi: string
   /** 同步时自动把 Gitee 账号下未绑定的非 fork 仓库立项导入。 */
   autoImportGitee: boolean
+  /** 同上，GitHub 侧。 */
+  autoImportGithub: boolean
   githubToken: string
   githubApi: string
 }
@@ -34,6 +38,7 @@ export function loadConfig(env = process.env): Config {
     port: int(env.PORT, 8787, 1, 65535),
     dataDir: env.DATA_DIR || join(process.cwd(), 'data'),
     webDir: env.WEB_DIR || join(process.cwd(), 'web'),
+    webVariantsDir: env.WEB_VARIANTS_DIR || join(process.cwd(), 'web-variants'),
     authUser: (env.AUTH_USER || 'admin').trim(),
     authPassword: env.AUTH_PASSWORD || null,
     sessionTtlHours: int(env.SESSION_TTL_HOURS, 168, 1, 24 * 365),
@@ -45,6 +50,7 @@ export function loadConfig(env = process.env): Config {
     giteeToken: (env.GITEE_TOKEN || '').trim(),
     giteeApi: (env.GITEE_API || 'https://gitee.com/api/v5').replace(/\/+$/, ''),
     autoImportGitee: env.AUTO_IMPORT_GITEE === 'true',
+    autoImportGithub: env.AUTO_IMPORT_GITHUB === 'true',
     githubToken: (env.GITHUB_TOKEN || '').trim(),
     githubApi: (env.GITHUB_API || 'https://api.github.com').replace(/\/+$/, ''),
   }

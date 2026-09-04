@@ -49,7 +49,7 @@ PORT=8787 AUTH_USER=admin AUTH_PASSWORD=xxxx node dist/server.js
 | `PORT` | 8787 | 监听端口 |
 | `DATA_DIR` | ./data | 数据目录 |
 | `AUTH_USER` / `AUTH_PASSWORD` | admin / 随机 | 仅首次生成凭据时用；密码不设则随机生成打印一次 |
-| `GITEE_TOKEN` / `GITHUB_TOKEN` | 空 | 只读令牌；私有仓库必配，公开仓库不配也能用但限速 |
+| `GITEE_TOKEN` / `GITHUB_TOKEN` | 空 | 只读令牌；不配的源整体禁用，无匿名请求 |
 | `SYNC_INTERVAL_MIN` | 15 | 自动同步间隔（分钟），0 关闭 |
 | `GIT_LOOKBACK_DAYS` | 30 | 首次绑定仓库的回看天数 |
 | `TRUST_PROXY` | false | nginx 后面置 true（配合 x-real-ip） |

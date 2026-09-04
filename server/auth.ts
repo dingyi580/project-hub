@@ -3,22 +3,28 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from '
 import { dirname, join } from 'node:path'
 
 /**
- * 账号密码登录：
- *  - 凭据 scrypt 加盐哈希存 DATA_DIR/auth.json，明文密码绝不落盘
- *  - 会话是随机 token（HttpOnly cookie），持久化到 sessions.json，服务重启不掉线
- *  - 登录失败按来源 IP 限速（连续失败锁定），防爆破
+ * 多账户鉴权：
+ *  - auth.json v2：{ version, users: [{username, salt, hash, role, updatedAt}] }
+ *  - admin 全权；viewer（临时账户）只读——写入拦截在路由层
+ *  - 凭据 scrypt 加盐哈希，明文密码绝不落盘；旧版单账户文件自动迁移为 admin
+ *  - 会话 token → {user, expiry}，持久化到 sessions.json，重启不掉线；
+ *    旧版 token→expiry 的会话全部归属当时的唯一账户（admin）
  */
 
-interface Credentials {
+export type Role = 'admin' | 'viewer'
+
+export interface UserCred {
   username: string
   salt: string // hex
   hash: string // hex, scrypt(password, salt, 64)
+  role: Role
   updatedAt: string
 }
 
 const SCRYPT_KEYLEN = 64
 const LOCK_FAILS = 8
 const LOCK_MS = 10 * 60 * 1000
+const USERNAME_RE = /^[a-zA-Z0-9_-]{2,32}$/
 
 function hashPassword(password: string, saltHex: string): string {
   return scryptSync(password, Buffer.from(saltHex, 'hex'), SCRYPT_KEYLEN).toString('hex')
@@ -43,12 +49,17 @@ function writeJsonAtomic(file: string, value: unknown): void {
   renameSync(tmp, file)
 }
 
+interface Session {
+  user: string
+  exp: number
+}
+
 export class Auth {
-  readonly username: string
+  readonly username: string // 主账户（admin），仅作日志与兼容
   private credFile: string
-  private cred: Credentials
+  private users = new Map<string, UserCred>()
   private sessionsFile: string
-  private sessions = new Map<string, number>() // token -> 过期时间戳 ms
+  private sessions = new Map<string, Session>()
   private ttlMs: number
   private attempts = new Map<string, { fails: number; lockUntil: number }>()
 
@@ -58,42 +69,65 @@ export class Auth {
     this.ttlMs = ttlMs
     mkdirSync(dataDir, { recursive: true })
 
-    const existing = readJson<Partial<Credentials>>(this.credFile)
-    if (existing && existing.username && existing.salt && existing.hash) {
-      this.cred = existing as Credentials
-      this.username = this.cred.username
-    } else {
+    if (existsSync(this.credFile)) {
+      const raw = readJson<any>(this.credFile)
+      if (raw?.version === 2 && Array.isArray(raw.users)) {
+        for (const u of raw.users) {
+          if (u?.username && u.salt && u.hash) {
+            this.users.set(String(u.username), {
+              username: String(u.username),
+              salt: String(u.salt),
+              hash: String(u.hash),
+              role: u.role === 'viewer' ? 'viewer' : 'admin',
+              updatedAt: String(u.updatedAt ?? new Date().toISOString()),
+            })
+          }
+        }
+      } else if (raw?.username && raw.salt && raw.hash) {
+        // v1 单账户 → 迁移为 admin
+        this.users.set(String(raw.username), {
+          username: String(raw.username),
+          salt: String(raw.salt),
+          hash: String(raw.hash),
+          role: 'admin',
+          updatedAt: new Date().toISOString(),
+        })
+        this.persist()
+      }
+    }
+
+    if (this.users.size === 0) {
       const password = initialPassword && initialPassword.length >= 6
         ? initialPassword
-        : randomHex(8) // 未提供初始密码则随机生成，启动日志里打印一次
-      this.cred = {
-        username,
-        salt: randomHex(16),
-        hash: '',
-        updatedAt: new Date().toISOString(),
-      }
-      this.cred.hash = hashPassword(password, this.cred.salt)
-      writeJsonAtomic(this.credFile, this.cred)
-      this.username = this.cred.username
+        : randomHex(8)
+      this.upsertUser(username, password, 'admin')
       if (!initialPassword) {
-        console.warn(`[auth] 已生成初始账号。用户名: ${this.cred.username}  初始密码: ${password}`)
+        console.warn(`[auth] 已生成初始账号。用户名: ${username}  初始密码: ${password}`)
         console.warn('[auth] 请登录后在面板中修改密码。此密码不会再次显示。')
       }
     }
+    const admin = [...this.users.values()].find((u) => u.role === 'admin')
+    this.username = admin?.username ?? username
     this.loadSessions()
   }
 
-  /** 首次启动且未配置 AUTH_PASSWORD 时，用于判断是否要提示随机密码。 */
-  static needsInitialPassword(dataDir: string): boolean {
-    return !existsSync(join(dataDir, 'auth.json'))
+  private persist(): void {
+    writeJsonAtomic(this.credFile, { version: 2, users: [...this.users.values()] })
   }
 
   private loadSessions(): void {
-    const raw = readJson<Record<string, number>>(this.sessionsFile)
+    const raw = readJson<Record<string, unknown>>(this.sessionsFile)
+    if (!raw) return
     const now = Date.now()
-    if (raw) {
-      for (const [token, exp] of Object.entries(raw)) {
-        if (typeof exp === 'number' && exp > now) this.sessions.set(token, exp)
+    for (const [token, v] of Object.entries(raw)) {
+      // v2: {user, exp}；v1: 纯数字过期时间——当时只有 admin 一个账户
+      if (v && typeof v === 'object' && typeof (v as any).user === 'string') {
+        const s = v as { user: string; exp: number }
+        if (typeof s.exp === 'number' && s.exp > now && this.users.has(s.user)) {
+          this.sessions.set(token, { user: s.user, exp: s.exp })
+        }
+      } else if (typeof v === 'number' && v > now && this.username) {
+        this.sessions.set(token, { user: this.username, exp: v })
       }
     }
   }
@@ -102,48 +136,92 @@ export class Auth {
     writeJsonAtomic(this.sessionsFile, Object.fromEntries(this.sessions))
   }
 
-  verify(username: string, password: string): boolean {
-    const uOk = username.trim() === this.cred.username
-    const expect = Buffer.from(this.cred.hash, 'hex')
-    const got = Buffer.from(hashPassword(password, this.cred.salt), 'hex')
-    const pOk = expect.length === got.length && timingSafeEqual(expect, got)
-    return uOk && pOk
+  verify(username: string, password: string): UserCred | null {
+    const u = this.users.get(username.trim())
+    if (!u) return null
+    const expect = Buffer.from(u.hash, 'hex')
+    const got = Buffer.from(hashPassword(password, u.salt), 'hex')
+    const ok = expect.length === got.length && timingSafeEqual(expect, got)
+    return ok ? u : null
   }
 
-  changePassword(oldPassword: string, newPassword: string): void {
-    if (!this.verify(this.cred.username, oldPassword)) throw new Error('原密码不正确')
+  changePassword(username: string, oldPassword: string, newPassword: string): void {
+    const u = this.users.get(username)
+    if (!u) throw new Error('账户不存在')
+    if (!this.verify(username, oldPassword)) throw new Error('原密码不正确')
     if (typeof newPassword !== 'string' || newPassword.length < 6) throw new Error('新密码至少 6 位')
-    this.cred.salt = randomHex(16)
-    this.cred.hash = hashPassword(newPassword, this.cred.salt)
-    this.cred.updatedAt = new Date().toISOString()
-    writeJsonAtomic(this.credFile, this.cred)
+    u.salt = randomHex(16)
+    u.hash = hashPassword(newPassword, u.salt)
+    u.updatedAt = new Date().toISOString()
+    this.persist()
+  }
+
+  /** 新建/更新账户（仅 admin 调用）。 */
+  upsertUser(username: string, password: string, role: Role): UserCred {
+    const name = String(username ?? '').trim()
+    if (!USERNAME_RE.test(name)) throw new Error('用户名只能是 2-32 位字母/数字/下划线/短横线')
+    if (typeof password !== 'string' || password.length < 6) throw new Error('密码至少 6 位')
+    const existing = this.users.get(name)
+    const u: UserCred = {
+      username: name,
+      salt: randomHex(16),
+      hash: '',
+      role: role === 'viewer' ? 'viewer' : 'admin',
+      updatedAt: new Date().toISOString(),
+    }
+    u.hash = hashPassword(password, u.salt)
+    this.users.set(name, u)
+    this.persist()
+    if (existing && existing.role !== u.role) {
+      // 角色变动后旧会话的权限立即失效：踢掉该用户全部会话
+      for (const [t, s] of this.sessions) if (s.user === name) this.sessions.delete(t)
+      this.persistSessions()
+    }
+    return u
+  }
+
+  deleteUser(username: string): void {
+    const u = this.users.get(username)
+    if (!u) throw new Error('账户不存在')
+    if (u.role === 'admin' && [...this.users.values()].filter((x) => x.role === 'admin').length <= 1) {
+      throw new Error('不能删除最后一个管理员')
+    }
+    this.users.delete(username)
+    for (const [t, s] of this.sessions) if (s.user === username) this.sessions.delete(t)
+    this.persist()
+  }
+
+  listUsers(): Array<{ username: string; role: Role; updatedAt: string }> {
+    return [...this.users.values()].map((u) => ({ username: u.username, role: u.role, updatedAt: u.updatedAt }))
   }
 
   // ─── 会话 ───
 
-  createSession(): { token: string; maxAge: number } {
+  createSession(username: string): { token: string; maxAge: number } {
     const token = randomBytes(32).toString('base64url')
-    this.sessions.set(token, Date.now() + this.ttlMs)
+    this.sessions.set(token, { user: username, exp: Date.now() + this.ttlMs })
     this.persistSessions()
     return { token, maxAge: Math.floor(this.ttlMs / 1000) }
   }
 
-  /** 校验会话；剩余不足半程时顺手续期（滑动过期）。 */
-  checkSession(token: string | undefined): boolean {
-    if (!token) return false
-    const exp = this.sessions.get(token)
-    if (exp === undefined) return false
+  /** 校验会话；剩余不足半程时顺绪续期（滑动过期）。 */
+  checkSession(token: string | undefined): { username: string; role: Role } | null {
+    if (!token) return null
+    const s = this.sessions.get(token)
+    if (!s) return null
     const now = Date.now()
-    if (exp <= now) {
+    if (s.exp <= now) {
       this.sessions.delete(token)
       this.persistSessions()
-      return false
+      return null
     }
-    if (exp - now < this.ttlMs / 2) {
-      this.sessions.set(token, now + this.ttlMs)
+    if (s.exp - now < this.ttlMs / 2) {
+      s.exp = now + this.ttlMs
       this.persistSessions()
     }
-    return true
+    const u = this.users.get(s.user)
+    if (!u) return null // 账户已删，会话作废
+    return { username: u.username, role: u.role }
   }
 
   dropSession(token: string | undefined): void {

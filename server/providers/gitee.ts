@@ -1,7 +1,7 @@
 import type { RepoRef } from '../store'
 import { repoFullName } from '../store'
 import { fetchJson, friendlyError, splitMessage } from './http'
-import type { GitProvider, OwnedRepo, RemoteCommitLite, RepoSummary } from './types'
+import type { GitProvider, OwnedRepo, RemoteCommitLite, RepoPull, RepoSummary } from './types'
 
 const PAGE_CAP = 10 // 最多 10 页 × 100 条，防极端仓库把同步拖死
 
@@ -37,6 +37,24 @@ export function createGiteeProvider(token: string, apiBase: string): GitProvider
         if (batch.length < 100) break
       }
       return out
+    },
+
+    async listPulls(ref: RepoRef): Promise<RepoPull[]> {
+      const list = await fetchJson(
+        `${apiBase}/repos/${ref.owner}/${ref.repo}/pulls?state=open&sort=updated&direction=desc&per_page=20`, headers)
+      if (!Array.isArray(list)) return []
+      return list.map((p: any) => ({
+        provider: 'gitee' as const,
+        fullName: repoFullName(ref),
+        number: Number(p?.number) || 0,
+        title: String(p?.title ?? ''),
+        author: String(p?.user?.login ?? ''),
+        branch: String(p?.head?.ref ?? ''),
+        createdAt: String(p?.created_at ?? ''),
+        updatedAt: String(p?.updated_at ?? ''),
+        draft: Boolean(p?.draft),
+        url: String(p?.html_url ?? `https://gitee.com/${ref.owner}/${ref.repo}/pulls/${p?.number ?? ''}`),
+      }))
     },
 
     async listCommits(ref: RepoRef, sinceIso: string): Promise<RemoteCommitLite[]> {

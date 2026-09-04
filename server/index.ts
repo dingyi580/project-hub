@@ -1,5 +1,5 @@
 import { type IncomingMessage, type ServerResponse, createServer } from 'node:http'
-import { readFileSync, existsSync } from 'node:fs'
+import { readFileSync, existsSync, readdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { loadConfig } from './config'
 import { type Project, type RepoRef, openStore, parseRepoRef, repoFullName, serializeRepo } from './store'
@@ -25,9 +25,10 @@ const cfg = loadConfig()
 const store = openStore(cfg.dataDir)
 const auth = new Auth(cfg.dataDir, cfg.authUser, cfg.authPassword, cfg.sessionTtlHours * 3600 * 1000)
 
+// 未配置令牌的源一律不注册——绝不发匿名请求
 const providers: Partial<Record<string, GitProvider>> = {
-  gitee: createGiteeProvider(cfg.giteeToken, cfg.giteeApi),
-  github: createGithubProvider(cfg.githubToken, cfg.githubApi),
+  gitee: cfg.giteeToken ? createGiteeProvider(cfg.giteeToken, cfg.giteeApi) : undefined,
+  github: cfg.githubToken ? createGithubProvider(cfg.githubToken, cfg.githubApi) : undefined,
 }
 const syncer = createSyncer(cfg, providers)
 
@@ -110,20 +111,142 @@ const MIME: Record<string, string> = {
   '.webp': 'image/webp',
 }
 
-function serveStatic(req: IncomingMessage, res: ServerResponse): boolean {
-  if (req.method !== 'GET') return false
-  const path = (req.url ?? '/').split('?')[0]
-  let file: string | null = null
-  if (path === '/' || path === '/index.html') file = 'index.html'
-  else if (path === '/main.js') file = 'main.js'
-  else if (path === '/favicon.svg') file = 'favicon.svg'
-  else if (path === '/health' || path === '/api/health') {
-    // /api/health 在路由层处理，这里只兜 /health 别名
+// ═══ 多 UI 支持 ═══
+// web/ 是默认 UI（挂在 /）；web-variants/<id>/ 下每格是一款 UI（挂在 /ui/<id>/）。
+// 页面在伺服时做两件事：把绝对资源引用改写到自己前缀下、注入浮空气泡切换器。
+// 不改任何 UI 的源文件。
+
+interface UiVariant {
+  id: string
+  dir: string
+  label: string
+}
+
+function extractTitle(html: string): string {
+  const t = (html.match(/<title>([^<]+)<\/title>/i)?.[1] ?? '').trim()
+  return t.split('·')[0].trim() || '未命名'
+}
+
+function listVariants(rootDir: string): UiVariant[] {
+  try {
+    return readdirSync(rootDir, { withFileTypes: true })
+      .filter((e) => e.isDirectory() && /^[a-z0-9][a-z0-9-]*$/i.test(e.name))
+      .filter((e) => existsSync(join(rootDir, e.name, 'index.html')))
+      .map((e) => {
+        const html = readFileSync(join(rootDir, e.name, 'index.html'), 'utf8')
+        return { id: e.name.replace(/^ui-/, ''), dir: e.name, label: extractTitle(html) }
+      })
+  } catch {
+    return []
   }
-  if (!file) return false
-  const full = join(cfg.webDir, file)
-  if (!existsSync(full)) return false
-  const ext = file.slice(file.lastIndexOf('.'))
+}
+
+const uiVariants = listVariants(cfg.webVariantsDir)
+const defaultUiLabel = existsSync(join(cfg.webDir, 'index.html'))
+  ? extractTitle(readFileSync(join(cfg.webDir, 'index.html'), 'utf8'))
+  : '默认'
+
+/** 浮空气泡切换器（注入到每个 UI 页面底部；样式带 phvs- 前缀，避免与宿主 UI 冲突）。 */
+function switcherWidget(): string {
+  return `<style id="phvs-style">
+.phvs-bubble{position:fixed;right:18px;bottom:18px;width:44px;height:44px;border-radius:50%;
+  background:rgba(22,28,48,0.42);border:1px solid rgba(255,255,255,0.35);backdrop-filter:blur(8px);
+  -webkit-backdrop-filter:blur(8px);color:#fff;font-size:19px;display:flex;align-items:center;justify-content:center;
+  cursor:pointer;z-index:2147483000;opacity:.42;transition:opacity .25s,transform .25s;user-select:none;
+  box-shadow:0 4px 18px rgba(0,0,0,0.35);font-family:system-ui,sans-serif}
+.phvs-bubble:hover{opacity:1;transform:translateY(-2px)}
+.phvs-badge{position:absolute;top:-4px;right:-4px;min-width:18px;height:18px;border-radius:9px;
+  background:#e5484d;color:#fff;font-size:11px;font-weight:700;display:none;align-items:center;
+  justify-content:center;padding:0 5px;box-shadow:0 2px 6px rgba(0,0,0,0.4)}
+.phvs-badge.on{display:flex}
+.phvs-menu{position:fixed;right:18px;bottom:72px;min-width:210px;max-width:340px;max-height:min(480px,64vh);overflow:auto;
+  background:rgba(14,19,38,0.88);backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);
+  border:1px solid rgba(255,255,255,0.22);border-radius:12px;padding:6px;z-index:2147483000;
+  box-shadow:0 12px 40px rgba(0,0,0,0.5);display:none;font-family:system-ui,sans-serif}
+.phvs-menu.open{display:block}
+.phvs-menu .phvs-item{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 12px;
+  border-radius:8px;color:#dfe6f5;font-size:13px;cursor:pointer;white-space:nowrap}
+.phvs-menu .phvs-item:hover{background:rgba(255,255,255,0.10)}
+.phvs-menu .phvs-item.on{color:#f2d492;background:rgba(242,212,146,0.12);font-weight:600}
+.phvs-menu .phvs-cap{padding:8px 12px 4px;font-size:10px;letter-spacing:.14em;color:#8d99bb}
+.phvs-pr{display:block;padding:8px 12px;border-radius:8px;color:#dfe6f5;text-decoration:none}
+.phvs-pr:hover{background:rgba(255,255,255,0.10)}
+.phvs-pr .t{font-size:12.5px;line-height:1.45;white-space:normal}
+.phvs-pr .m{font-size:10.5px;color:#8d99bb;margin-top:3px;display:flex;gap:8px;flex-wrap:wrap}
+.phvs-div{height:1px;background:rgba(255,255,255,0.10);margin:6px 4px}
+</style>
+<script id="phvs-script">(function(){
+  var b=document.createElement('div');b.className='phvs-bubble';b.title='界面切换 / 待审拉取请求';b.textContent='◈';
+  var badge=document.createElement('span');badge.className='phvs-badge';b.appendChild(badge);
+  var m=document.createElement('div');m.className='phvs-menu';
+  var uis=[],pulls=[];
+  function path(){return location.pathname.replace(/\\/$/,'')}
+  function esc(s){return String(s).replace(/</g,'&lt;')}
+  function ago(iso){var s=(Date.now()-Date.parse(iso))/1000;if(s<3600)return Math.max(1,s/60|0)+' 分钟前';if(s<86400)return (s/3600|0)+' 小时前';return (s/86400|0)+' 天前'}
+  function render(){
+    var html='';
+    if(pulls.length){
+      html+='<div class="phvs-cap">待审拉取请求 · PULL REQUESTS ('+pulls.length+')</div>';
+      pulls.slice(0,15).forEach(function(p){
+        html+='<a class="phvs-pr" href="'+esc(p.url)+'" target="_blank" rel="noreferrer">'
+          +'<div class="t">'+(p.draft?'[草稿] ':'')+esc(p.fullName)+' #'+p.number+' · '+esc(p.title)+'</div>'
+          +'<div class="m"><span>'+esc(p.provider==='github'?'GitHub':'Gitee')+'</span><span>⑂ '+esc(p.branch)+'</span><span>@'+esc(p.author)+'</span><span>'+ago(p.updatedAt)+'</span></div></a>';
+      });
+      if(pulls.length>15)html+='<div class="phvs-cap">…另有 '+(pulls.length-15)+' 条</div>';
+      html+='<div class="phvs-div"></div>';
+    }
+    html+='<div class="phvs-cap">界面 · UI SKINS</div>';
+    var cur=path();
+    uis.forEach(function(u){
+      var on=cur===u.path.replace(/\\/$/,'');
+      html+='<div class="phvs-item'+(on?' on':'')+'" data-p="'+u.path+'"><span>'+esc(u.label)+'</span><span style="opacity:.45;font-size:11px">'+(u.path==='/'?'默认':u.path)+'</span></div>';
+    });
+    m.innerHTML=html;
+    m.querySelectorAll('.phvs-item').forEach(function(i){i.onclick=function(){location.href=i.getAttribute('data-p')}});
+    badge.textContent=pulls.length>99?'99+':String(pulls.length);
+    badge.classList.toggle('on',pulls.length>0);
+  }
+  fetch('/api/uis').then(function(r){return r.json()}).then(function(d){uis=d.uis||[];render()}).catch(function(){});
+  function loadPulls(){fetch('/api/pulls').then(function(r){if(!r.ok)throw 0;return r.json()}).then(function(d){pulls=d.pulls||[];render()}).catch(function(){pulls=[];render()})}
+  loadPulls();
+  b.onclick=function(e){e.stopPropagation();m.classList.toggle('open');loadPulls()};
+  document.addEventListener('click',function(){m.classList.remove('open')});
+  m.onclick=function(e){e.stopPropagation()};
+  // 挂在 documentElement 上：宿主 UI 若重写 body.innerHTML（登录流程常见）也冲不掉
+  function boot(){document.documentElement.appendChild(b);document.documentElement.appendChild(m)}
+  if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',boot);else boot();
+})();</script>`
+}
+
+/** 绝对引用改写到 variant 前缀下，并注入气泡。 */
+function serveUiHtml(fullPath: string, prefix: string, res: ServerResponse): void {
+  let html = readFileSync(fullPath, 'utf8')
+  if (prefix) {
+    html = html
+      .replace(/(src|href)=(["'])\/main\.js\2/gi, `$1=$2${prefix}/main.js$2`)
+      .replace(/(src|href)=(["'])\/favicon\.svg\2/gi, `$1=$2${prefix}/favicon.svg$2`)
+  }
+  // 页面标题统一以「项目管理面板」开头（这是它的身份），主题名只作后缀
+  const rawTitle = html.match(/<title>([^<]*)<\/title>/i)?.[1] ?? ''
+  const theme = rawTitle.split('·')[0].trim()
+  if (rawTitle) {
+    html = html.replace(/<title>[^<]*<\/title>/i, `<title>项目管理面板 · ${theme}</title>`)
+  }
+  html = html.replace(/<\/body>/i, () => switcherWidget() + '</body>')
+  if (!html.includes('phvs-bubble')) html += switcherWidget() // 没有 </body> 时兜底
+  res.writeHead(200, {
+    'content-type': 'text/html; charset=utf-8',
+    'cache-control': 'no-cache',
+    'x-content-type-options': 'nosniff',
+    'x-frame-options': 'DENY',
+    'referrer-policy': 'same-origin',
+  })
+  res.end(html)
+}
+
+function serveFile(fullPath: string, res: ServerResponse): boolean {
+  if (!existsSync(fullPath)) return false
+  const ext = fullPath.slice(fullPath.lastIndexOf('.'))
   res.writeHead(200, {
     'content-type': MIME[ext] || 'application/octet-stream',
     'cache-control': 'no-cache',
@@ -131,8 +254,64 @@ function serveStatic(req: IncomingMessage, res: ServerResponse): boolean {
     'x-frame-options': 'DENY',
     'referrer-policy': 'same-origin',
   })
-  res.end(readFileSync(full))
+  res.end(readFileSync(fullPath))
   return true
+}
+
+function serveStatic(req: IncomingMessage, res: ServerResponse): boolean {
+  if (req.method !== 'GET') return false
+  const path = decodeURIComponent((req.url ?? '/').split('?')[0])
+
+  // /ui/<id>[/...] —— 各款变体
+  const vm = path.match(/^\/ui\/([a-z0-9-]+)(\/(?:index\.html|main\.js|favicon\.svg)?)?\/?$/i)
+  if (vm) {
+    const v = uiVariants.find((x) => x.id === vm[1])
+    if (!v) return false
+    const base = join(cfg.webVariantsDir, v.dir)
+    const sub = (vm[2] || '/').replace(/^\//, '')
+    if (sub === '' || sub === 'index.html') {
+      serveUiHtml(join(base, 'index.html'), `/ui/${v.id}`, res)
+      return true
+    }
+    return serveFile(join(base, sub), res)
+  }
+
+  // 默认 UI（/）
+  if (path === '/' || path === '/index.html') {
+    if (!existsSync(join(cfg.webDir, 'index.html'))) return false
+    serveUiHtml(join(cfg.webDir, 'index.html'), '', res)
+    return true
+  }
+  if (path === '/main.js' || path === '/favicon.svg') {
+    return serveFile(join(cfg.webDir, path.slice(1)), res)
+  }
+  return false
+}
+
+// ═══ 仓库状态缓存 ═══
+// 面板 60s 自动刷新会反复拉 /project/repos；匿名 GitHub 限速 60 次/小时，
+// 不缓存的话一个开着详情页的浏览器就能把额度烧干。成功结果缓存 10 分钟，
+// 失败结果缓存 90 秒（防打转），失败但有旧的成功结果时返回旧值（标注 stale）。
+
+const repoSummaryCache = new Map<string, { at: number; data: any }>()
+const SUMMARY_TTL_OK = 10 * 60 * 1000
+const SUMMARY_TTL_ERR = 90 * 1000
+
+async function getRepoSummaryCached(ref: RepoRef): Promise<any> {
+  const key = `${ref.provider}:${ref.owner}/${ref.repo}`
+  const hit = repoSummaryCache.get(key)
+  const ttl = hit && hit.data?.ok ? SUMMARY_TTL_OK : SUMMARY_TTL_ERR
+  if (hit && Date.now() - hit.at < ttl) return hit.data
+  const provider = providers[ref.provider]
+  let data: any
+  if (!provider) {
+    data = { provider: ref.provider, fullName: `${ref.owner}/${ref.repo}`, ok: false, error: '该来源未启用' }
+  } else {
+    data = await provider.getRepoSummary(ref)
+  }
+  repoSummaryCache.set(key, { at: Date.now(), data })
+  if (!data.ok && hit?.data?.ok) return { ...hit.data, stale: true }
+  return data
 }
 
 // ═══ 同步编排 ═══
@@ -159,25 +338,28 @@ async function syncProject(p: Project, opts: { full?: boolean } = {}): Promise<P
 }
 
 /**
- * 自动立项：把 Gitee 账号下尚未绑定到任何项目的非 fork 仓库导入为项目。
+ * 自动立项：把 Gitee / GitHub 账号下尚未绑定到任何项目的非 fork 仓库导入为项目。
  * 用户主动解绑/销毁过的仓库在 meta.importSkip 里，不再复活。
  */
-async function importMissingGitee(): Promise<string[]> {
-  const provider = providers.gitee
-  if (!cfg.autoImportGitee || !provider?.configured || !provider.listOwnedRepos) return []
+async function importMissing(kind: 'gitee' | 'github'): Promise<string[]> {
+  const provider = providers[kind]
+  const enabled = kind === 'gitee' ? cfg.autoImportGitee : cfg.autoImportGithub
+  if (!enabled || !provider?.configured || !provider.listOwnedRepos) return []
   let owned
   try {
     owned = await provider.listOwnedRepos()
   } catch (e) {
-    console.warn('[import] Gitee 仓库枚举失败:', e instanceof Error ? e.message : e)
+    console.warn(`[import] ${kind} 仓库枚举失败:`, e instanceof Error ? e.message : e)
     return []
   }
   const bound = new Set(store.all().flatMap((p) => p.repos.map(serializeRepo)))
   const skip = new Set(store.meta().importSkip ?? [])
   const created: string[] = []
   for (const r of owned) {
-    if (r.isFork) continue
-    const key = `gitee:${r.owner}/${r.repo}`
+    // Gitee 侧滤掉随手 fork 的他人仓库；GitHub 侧按用户要求全量进（含 fork——
+    // 自己名下活跃推送的 fork 也是真实项目）
+    if (r.isFork && kind === 'gitee') continue
+    const key = `${kind}:${r.owner}/${r.repo}`
     if (bound.has(key) || skip.has(key)) continue
     const p = store.create({
       name: r.name || r.repo,
@@ -187,12 +369,47 @@ async function importMissingGitee(): Promise<string[]> {
     })
     created.push(`${p.id} ${p.name} (${r.owner}/${r.repo})`)
   }
-  if (created.length > 0) console.log('[import] 自 Gitee 自动立项 ' + created.length + ' 个: ' + created.join('、'))
+  if (created.length > 0) console.log(`[import] 自 ${provider.label} 自动立项 ${created.length} 个: ` + created.join('、'))
   return created
 }
 
+// ─── 拉取请求（PR）聚合：所有绑定仓库的开放 PR，供气泡角标与列表 ───
+
+const pullsCache = new Map<string, { at: number; data: any[] }>()
+const PULLS_TTL = 5 * 60 * 1000
+const PULLS_TTL_ERR = 90 * 1000
+
+async function pullsForRef(ref: RepoRef): Promise<any[]> {
+  const key = `${ref.provider}:${ref.owner}/${ref.repo}`
+  const isErr = (d: any[]): boolean => d.length === 1 && d[0]?.err === true
+  const hit = pullsCache.get(key)
+  if (hit && Date.now() - hit.at < (isErr(hit.data) ? PULLS_TTL_ERR : PULLS_TTL)) return hit.data
+  const provider = providers[ref.provider]
+  let data: any[] = []
+  if (provider?.listPulls) {
+    try {
+      data = await provider.listPulls(ref)
+    } catch (e) {
+      data = [{ err: true, fullName: repoFullName(ref), provider: ref.provider, error: e instanceof Error ? e.message : String(e) }]
+    }
+  }
+  pullsCache.set(key, { at: Date.now(), data })
+  return data
+}
+
+async function pullsForRefs(refs: RepoRef[]): Promise<any[]> {
+  const unique = new Map<string, RepoRef>()
+  for (const r of refs) unique.set(serializeRepo(r), r)
+  const lists = await Promise.all([...unique.values()].map((r) => pullsForRef(r)))
+  const flat = lists.flat().filter((x: any) => !x.err)
+  return flat.sort((a: any, b: any) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt))
+}
+
 async function syncAllProjects(opts: { full?: boolean } = {}): Promise<{ projects: ProjectSyncReport[]; added: number; imported: string[] }> {
-  const imported = await importMissingGitee() // 新立项的仓库在同轮同步里就会拉提交
+  const imported = [
+    ...(await importMissing('gitee')),   // 新立项的仓库在同轮同步里就会拉提交
+    ...(await importMissing('github')),
+  ]
   const reports: ProjectSyncReport[] = []
   for (const p of store.all()) {
     if (p.repos.length === 0) continue
@@ -247,6 +464,16 @@ async function handleApi(req: IncomingMessage, res: ServerResponse): Promise<voi
     })
   }
 
+  // 多 UI 清单（气泡切换器用；只暴露名字和路径，不含内部信息）
+  if (method === 'GET' && path === '/uis') {
+    return ok(res, {
+      uis: [
+        { label: defaultUiLabel, path: '/' },
+        ...uiVariants.map((v) => ({ label: v.label, path: `/ui/${v.id}/` })),
+      ],
+    })
+  }
+
   if (method === 'POST' && path === '/auth/login') {
     const key = clientKey(req)
     const locked = auth.lockRemaining(key)
@@ -256,18 +483,23 @@ async function handleApi(req: IncomingMessage, res: ServerResponse): Promise<voi
       })
     }
     const body = await readBody(req)
-    const user = String(body.username ?? '')
-    const pass = String(body.password ?? '')
-    const good = auth.verify(user, pass)
-    auth.recordLoginResult(key, good)
-    if (!good) return fail(res, 401, '用户名或密码不正确')
-    const { token, maxAge } = auth.createSession()
-    return ok(res, { username: user }, { 'set-cookie': sessionCookie(token, maxAge) })
+    const u = auth.verify(String(body.username ?? ''), String(body.password ?? ''))
+    auth.recordLoginResult(key, Boolean(u))
+    if (!u) return fail(res, 401, '用户名或密码不正确')
+    const { token, maxAge } = auth.createSession(u.username)
+    return ok(res, { username: u.username, role: u.role }, { 'set-cookie': sessionCookie(token, maxAge) })
   }
 
   // ── 以下全部需要会话 ──
-  if (!auth.checkSession(readCookie(req, COOKIE_NAME))) {
+  const session = auth.checkSession(readCookie(req, COOKIE_NAME))
+  if (!session) {
     return send(res, 401, { ok: false, error: '未登录或会话已过期' })
+  }
+  const isAdmin = session.role === 'admin'
+
+  // viewer（临时账户）只读：除登出/改自己密码外的所有写入一律拒绝
+  if (!isAdmin && method === 'POST' && path !== '/auth/logout' && path !== '/auth/password') {
+    return fail(res, 403, '临时账户为只读，仅可浏览')
   }
 
   if (method === 'POST' && path === '/auth/logout') {
@@ -276,17 +508,45 @@ async function handleApi(req: IncomingMessage, res: ServerResponse): Promise<voi
   }
 
   if (method === 'GET' && path === '/auth/me') {
-    return ok(res, { username: auth.username })
+    return ok(res, { username: session.username, role: session.role })
   }
 
   if (method === 'POST' && path === '/auth/password') {
     const body = await readBody(req)
-    auth.changePassword(String(body.oldPassword ?? ''), String(body.newPassword ?? ''))
+    auth.changePassword(session.username, String(body.oldPassword ?? ''), String(body.newPassword ?? ''))
+    return ok(res)
+  }
+
+  // ── 账户管理（仅 admin）──
+  if (isAdmin && method === 'GET' && path === '/users') {
+    return ok(res, { users: auth.listUsers() })
+  }
+  if (isAdmin && method === 'POST' && path === '/users') {
+    const body = await readBody(req)
+    const u = auth.upsertUser(String(body.username ?? ''), String(body.password ?? ''), body.role === 'viewer' ? 'viewer' : 'admin')
+    return ok(res, { user: { username: u.username, role: u.role } })
+  }
+  if (isAdmin && method === 'POST' && path === '/users/delete') {
+    const body = await readBody(req)
+    const name = String(body.username ?? '')
+    if (name === session.username) return fail(res, 400, '不能删除当前登录的账户')
+    auth.deleteUser(name)
     return ok(res)
   }
 
   if (method === 'GET' && path === '/state') {
     return ok(res, { projects: store.all(), meta: store.meta() })
+  }
+
+  if (method === 'GET' && path === '/pulls') {
+    const refs = store.all().flatMap((p) => p.repos)
+    return ok(res, { pulls: await pullsForRefs(refs) })
+  }
+
+  if (method === 'GET' && path === '/project/pulls') {
+    const id = String(url.searchParams.get('id') ?? '')
+    const p = store.find(id)
+    return ok(res, { pulls: await pullsForRefs(p.repos) })
   }
 
   if (method === 'GET' && path === '/providers') {
@@ -322,9 +582,9 @@ async function handleApi(req: IncomingMessage, res: ServerResponse): Promise<voi
   if (method === 'GET' && path === '/project/repos') {
     const id = String(url.searchParams.get('id') ?? '')
     const p = store.find(id)
-    const summaries = await Promise.all(p.repos.map((r) => providers[r.provider]?.getRepoSummary(r)))
+    const summaries = await Promise.all(p.repos.map((r) => getRepoSummaryCached(r)))
     return ok(res, {
-      repos: summaries.filter(Boolean),
+      repos: summaries,
       lastGitSyncAt: p.lastGitSyncAt ?? null,
     })
   }
@@ -384,8 +644,8 @@ const server = createServer((req, res) => {
 server.listen(cfg.port, '0.0.0.0', () => {
   console.log(`[project-hub] 已启动: http://0.0.0.0:${cfg.port}`)
   console.log(`[project-hub] 数据目录: ${cfg.dataDir}`)
-  console.log(`[project-hub] Gitee 令牌: ${providers.gitee?.configured ? '已配置' : '未配置（公开仓库可用，限速）'}`)
-  console.log(`[project-hub] GitHub 令牌: ${providers.github?.configured ? '已配置' : '未配置（公开仓库可用，限速）'}`)
+  console.log(`[project-hub] Gitee 令牌: ${providers.gitee ? '已配置' : '未配置（Gitee 同步已禁用）'}`)
+  console.log(`[project-hub] GitHub 令牌: ${providers.github ? '已配置' : '未配置（GitHub 同步已禁用）'}`)
   if (cfg.syncIntervalMin > 0) console.log(`[project-hub] 定时同步: 每 ${cfg.syncIntervalMin} 分钟`)
   scheduleSync()
 })
