@@ -3,36 +3,22 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>星野观测台 · STELLAR OBSERVATORY</title>
+  <title>皇家项目档案馆</title>
   <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
   <style>
-    html, body { margin: 0; height: 100%; background: #070b14; }
+    html, body { margin: 0; height: 100%; background: #070d20; }
     #boot {
-      position: fixed; inset: 0; display: flex; flex-direction: column; gap: 18px;
-      align-items: center; justify-content: center; color: #8b9bb5;
-      font-family: "Avenir Next", "Helvetica Neue", -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
-      font-size: 13px; font-weight: 300; letter-spacing: 0.3em;
-      background:
-        radial-gradient(38% 30% at 22% 28%, rgba(77, 232, 194, 0.08), transparent 70%),
-        radial-gradient(34% 30% at 74% 22%, rgba(138, 125, 255, 0.08), transparent 70%),
-        radial-gradient(40% 34% at 55% 78%, rgba(255, 122, 217, 0.05), transparent 70%),
-        #070b14;
+      position: fixed; inset: 0; display: flex; flex-direction: column; gap: 14px;
+      align-items: center; justify-content: center; color: #eed299;
+      font-family: Georgia, 'Times New Roman', 'Songti SC', serif;
+      font-size: 15px; letter-spacing: 0.12em;
     }
-    #boot .orbit { width: 46px; height: 46px; animation: spin 3.4s linear infinite; }
-    #boot .en { font-size: 10px; letter-spacing: 0.42em; color: #5b6a84; }
-    @keyframes spin { to { transform: rotate(360deg); } }
+    #boot .crest { font-size: 44px; animation: pulse 2.2s ease-in-out infinite; }
+    @keyframes pulse { 0%, 100% { opacity: 0.55; } 50% { opacity: 1; } }
   </style>
 </head>
 <body>
-  <div id="boot">
-    <svg class="orbit" viewBox="0 0 100 100" xmlns="http://www.w3.org/2000/svg">
-      <circle cx="50" cy="50" r="17" fill="#4de8c2" opacity="0.9"/>
-      <ellipse cx="50" cy="50" rx="36" ry="11" fill="none" stroke="#8a7dff" stroke-width="2"
-        stroke-opacity="0.8" transform="rotate(-18 50 50)"/>
-    </svg>
-    <div>正在校准星图…</div>
-    <div class="en">ALIGNING STAR MAP</div>
-  </div>
+  <div id="boot"><div class="crest">⚜️</div><div>正在展开皇家档案馆卷轴…</div></div>
   <script src="/main.js" defer></script>
 </body>
 </html>

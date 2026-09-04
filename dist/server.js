@@ -1,7 +1,7 @@
 import { createServer } from "node:http";
-import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
-import { randomBytes, scryptSync, timingSafeEqual } from "node:crypto";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { createHash, randomBytes, scryptSync, timingSafeEqual } from "node:crypto";
 //#region server/config.ts
 function int(v, dflt, min, max) {
 	const n = Number(v);
@@ -26,7 +26,8 @@ function loadConfig(env = process.env) {
 		autoImportGitee: env.AUTO_IMPORT_GITEE === "true",
 		autoImportGithub: env.AUTO_IMPORT_GITHUB === "true",
 		githubToken: (env.GITHUB_TOKEN || "").trim(),
-		githubApi: (env.GITHUB_API || "https://api.github.com").replace(/\/+$/, "")
+		githubApi: (env.GITHUB_API || "https://api.github.com").replace(/\/+$/, ""),
+		usageIngestTokens: (env.USAGE_INGEST_TOKENS || "").trim()
 	};
 }
 //#endregion
@@ -886,6 +887,820 @@ function createGithubProvider(token, apiBase) {
 		}
 	};
 }
+const VERSION = 1;
+const DAY = 864e5;
+const DEFAULT_SETTINGS = {
+	timezone: "Asia/Shanghai",
+	currency: "USD",
+	retentionDays: 0
+};
+function now() {
+	return (/* @__PURE__ */ new Date()).toISOString();
+}
+function finite(n, fallback = 0) {
+	return typeof n === "number" && Number.isFinite(n) ? n : fallback;
+}
+function text(v, fallback = "") {
+	return typeof v === "string" ? v : fallback;
+}
+function safeNumber(v) {
+	const n = Number(v);
+	return Number.isFinite(n) && n >= 0 ? n : 0;
+}
+function hash(value) {
+	return createHash("sha256").update(String(value)).digest("hex").slice(0, 16);
+}
+function loadJson(file, fallback) {
+	try {
+		return JSON.parse(readFileSync(file, "utf8"));
+	} catch {
+		return fallback;
+	}
+}
+function saveJson(file, value) {
+	mkdirSync(dirname(file), { recursive: true });
+	const temp = file + ".tmp";
+	writeFileSync(temp, JSON.stringify(value, null, 2), "utf8");
+	renameSync(temp, file);
+}
+function loadEvents(file) {
+	const map = /* @__PURE__ */ new Map();
+	try {
+		for (const line of readFileSync(file, "utf8").split("\n")) {
+			if (!line.trim()) continue;
+			try {
+				const event = JSON.parse(line);
+				if (event && typeof event.id === "string") map.set(event.id, event);
+			} catch {}
+		}
+	} catch {}
+	return map;
+}
+function appendEvent(file, event) {
+	mkdirSync(dirname(file), { recursive: true });
+	appendFileSync(file, JSON.stringify(event) + "\n", "utf8");
+}
+function compactEvents(file, events) {
+	mkdirSync(dirname(file), { recursive: true });
+	const temp = file + ".tmp";
+	writeFileSync(temp, [...events.values()].map((e) => JSON.stringify(e)).join("\n") + (events.size ? "\n" : ""), "utf8");
+	renameSync(temp, file);
+}
+/** 与上游 normalizeExternalEvent 逐字段对齐；机器身份由上报层盖章（machine 字段）。 */
+function normalizeExternalEvent(raw, machine) {
+	if (!raw || typeof raw !== "object") return null;
+	const id = text(raw.id).trim();
+	const ts = Number(raw.ts);
+	if (!id || !Number.isFinite(ts) || ts <= 0) return null;
+	const inputTokens = safeNumber(raw.inputTokens);
+	const outputTokens = safeNumber(raw.outputTokens);
+	const cacheReadTokens = safeNumber(raw.cacheReadTokens);
+	const cacheWriteTokens = safeNumber(raw.cacheWriteTokens);
+	const reasoningTokens = safeNumber(raw.reasoningTokens);
+	const sessionId = text(raw.sessionId) || id;
+	const status = [
+		"success",
+		"error",
+		"blocked",
+		"cancelled"
+	].includes(raw.status) ? raw.status : "success";
+	return {
+		...raw,
+		id,
+		machine,
+		sessionId,
+		ts,
+		vendor: text(raw.vendor, "unknown") || "unknown",
+		model: text(raw.model, "unknown") || "unknown",
+		rootSessionId: text(raw.rootSessionId) || sessionId,
+		parentSessionId: text(raw.parentSessionId),
+		delegationDepth: safeNumber(raw.delegationDepth),
+		origin: text(raw.origin, "main") || "main",
+		inputTokens,
+		outputTokens,
+		cacheReadTokens,
+		cacheWriteTokens,
+		reasoningTokens,
+		totalTokens: safeNumber(raw.totalTokens) || inputTokens + outputTokens + cacheReadTokens + cacheWriteTokens + reasoningTokens,
+		calls: safeNumber(raw.calls) || 1,
+		status,
+		durationMs: safeNumber(raw.durationMs),
+		ttftMs: raw.ttftMs == null ? null : safeNumber(raw.ttftMs),
+		tokensPerSec: raw.tokensPerSec == null ? null : safeNumber(raw.tokensPerSec),
+		contextPeakTokens: safeNumber(raw.contextPeakTokens),
+		contextWindowTokens: safeNumber(raw.contextWindowTokens),
+		turn: safeNumber(raw.turn),
+		step: safeNumber(raw.step),
+		source: text(raw.source, "external") || "external",
+		recordedAt: text(raw.recordedAt) || new Date(ts).toISOString()
+	};
+}
+const DTF_CACHE = /* @__PURE__ */ new Map();
+function dtf(timezone, withMinute) {
+	const tz = timezone || "UTC";
+	const key = tz + (withMinute ? "|m" : "|h");
+	let f = DTF_CACHE.get(key);
+	if (!f) {
+		const opts = {
+			timeZone: tz,
+			year: "numeric",
+			month: "2-digit",
+			day: "2-digit",
+			hour: "2-digit",
+			hourCycle: "h23"
+		};
+		if (withMinute) opts.minute = "2-digit";
+		f = new Intl.DateTimeFormat("en-CA", opts);
+		DTF_CACHE.set(key, f);
+	}
+	return f;
+}
+const DATE_PARTS_CACHE = /* @__PURE__ */ new Map();
+function dateParts(ts, timezone) {
+	const ck = ts + "|" + (timezone || "UTC");
+	const hit = DATE_PARTS_CACHE.get(ck);
+	if (hit) return hit;
+	const value = dateParts_(ts, timezone);
+	if (DATE_PARTS_CACHE.size > 4e5) DATE_PARTS_CACHE.clear();
+	DATE_PARTS_CACHE.set(ck, value);
+	return value;
+}
+function dateParts_(ts, timezone) {
+	try {
+		const parts = dtf(timezone, false).formatToParts(new Date(ts));
+		const out = Object.fromEntries(parts.filter((p) => p.type !== "literal").map((p) => [p.type, p.value]));
+		return {
+			date: `${out.year}-${out.month}-${out.day}`,
+			hour: Number(out.hour || 0)
+		};
+	} catch {
+		return dateParts_(ts, "UTC");
+	}
+}
+function localStamp(ts, timezone) {
+	try {
+		const parts = dtf(timezone, true).formatToParts(new Date(ts));
+		const out = Object.fromEntries(parts.filter((p) => p.type !== "literal").map((p) => [p.type, p.value]));
+		return {
+			date: `${out.year}-${out.month}-${out.day}`,
+			minutes: Number(out.hour || 0) * 60 + Number(out.minute || 0)
+		};
+	} catch {
+		return localStamp(ts, "UTC");
+	}
+}
+function hhmm(value) {
+	const m = /^(\d{1,2}):(\d{2})$/.exec(text(value).trim());
+	if (!m) return null;
+	const h = Number(m[1]);
+	const min = Number(m[2]);
+	if (h > 23 || min > 59) return null;
+	return h * 60 + min;
+}
+function normWindow(w) {
+	const from = hhmm(w?.from);
+	const to = hhmm(w?.to);
+	if (from === null || to === null) return null;
+	return {
+		from: text(w.from).trim(),
+		to: text(w.to).trim(),
+		fromMin: from,
+		toMin: to
+	};
+}
+function windowCovers(win, minutes) {
+	if (win.fromMin === win.toMin) return true;
+	if (win.fromMin < win.toMin) return minutes >= win.fromMin && minutes < win.toMin;
+	return minutes >= win.fromMin || minutes < win.toMin;
+}
+function priceValidAt(p, ts, timezone) {
+	const from = text(p.effectiveFrom).trim();
+	const to = text(p.effectiveTo).trim();
+	const windows = Array.isArray(p.windows) ? p.windows.map(normWindow).filter(Boolean) : [];
+	if (!from && !to && windows.length === 0) return true;
+	const { date, minutes } = localStamp(ts, timezone);
+	if (from && date < from) return false;
+	if (to && date > to) return false;
+	if (windows.length === 0) return true;
+	return windows.some((w) => windowCovers(w, minutes));
+}
+function priceSpecificity(p) {
+	const windows = Array.isArray(p.windows) ? p.windows.filter((w) => normWindow(w)) : [];
+	let score = 0;
+	if (windows.length > 0) score += 4;
+	if (text(p.effectiveFrom).trim()) score += 2;
+	if (text(p.effectiveTo).trim()) score += 1;
+	return score;
+}
+function bestPrice(candidates) {
+	return candidates.slice().sort((a, b) => priceSpecificity(b) - priceSpecificity(a) || text(b.effectiveFrom).localeCompare(text(a.effectiveFrom)) || text(b.updatedAt).localeCompare(text(a.updatedAt)))[0] || null;
+}
+function normalizePrice(body, existing, defaultCurrency) {
+	const base = existing || {};
+	const pick = (key, fallback) => body[key] === void 0 ? fallback : body[key];
+	const windows = Array.isArray(pick("windows", base.windows)) ? pick("windows", base.windows).map(normWindow).filter((w) => Boolean(w)).map((w) => ({
+		from: w.from,
+		to: w.to
+	})) : [];
+	const day = (value) => {
+		const v = text(value).trim();
+		return /^\d{4}-\d{2}-\d{2}$/.test(v) ? v : "";
+	};
+	return {
+		id: text(base.id) || text(body.id) || "price-" + hash(text(body.vendor) + "\0" + text(body.model) + "\0" + text(body.label) + "\0" + now()),
+		vendor: text(pick("vendor", base.vendor)).trim(),
+		model: text(pick("model", base.model)).trim() || "*",
+		matchType: pick("matchType", base.matchType) === "prefix" ? "prefix" : "exact",
+		label: text(pick("label", base.label)).trim().slice(0, 40),
+		currency: text(pick("currency", base.currency), defaultCurrency),
+		inputPer1M: safeNumber(pick("inputPer1M", base.inputPer1M)),
+		outputPer1M: safeNumber(pick("outputPer1M", base.outputPer1M)),
+		cacheReadPer1M: safeNumber(pick("cacheReadPer1M", base.cacheReadPer1M)),
+		cacheWritePer1M: safeNumber(pick("cacheWritePer1M", base.cacheWritePer1M)),
+		reasoningPer1M: safeNumber(pick("reasoningPer1M", base.reasoningPer1M)),
+		effectiveFrom: day(pick("effectiveFrom", base.effectiveFrom)),
+		effectiveTo: day(pick("effectiveTo", base.effectiveTo)),
+		windows,
+		createdAt: text(base.createdAt) || now(),
+		updatedAt: now()
+	};
+}
+function priceFor(pricing, vendor, model, ts, timezone) {
+	const at = ts ?? Date.now();
+	const live = pricing.filter((p) => p.vendor === vendor && priceValidAt(p, at, timezone));
+	const exact = bestPrice(live.filter((p) => p.model === model && (p.matchType || "exact") === "exact"));
+	if (exact) return exact;
+	const prefixed = live.filter((p) => (p.matchType || "exact") === "prefix" && p.model && model.startsWith(p.model));
+	if (prefixed.length) {
+		const longest = Math.max(...prefixed.map((p) => p.model.length));
+		const best = bestPrice(prefixed.filter((p) => p.model.length === longest));
+		if (best) return best;
+	}
+	return bestPrice(live.filter((p) => !p.model || p.model === "*"));
+}
+function eventCost(event, pricing, timezone) {
+	const p = priceFor(pricing, event.vendor, event.model, event.ts, timezone);
+	if (!p) return {
+		total: 0,
+		known: false,
+		currency: "USD"
+	};
+	const per = (key) => safeNumber(p[key]) / 1e6;
+	const input = event.inputTokens * per("inputPer1M");
+	const cacheRead = event.cacheReadTokens * per("cacheReadPer1M");
+	const cacheWrite = event.cacheWriteTokens * per("cacheWritePer1M");
+	const output = event.outputTokens * per("outputPer1M");
+	const reasoning = event.reasoningTokens * per("reasoningPer1M");
+	return {
+		total: input + cacheRead + cacheWrite + output + reasoning,
+		known: true,
+		currency: text(p.currency, "USD"),
+		input,
+		cacheRead,
+		cacheWrite,
+		output,
+		reasoning,
+		priceId: p.id,
+		priceLabel: text(p.label)
+	};
+}
+function statusIsError(status) {
+	return status !== "success";
+}
+const WELL_KNOWN_HOSTS = {
+	"deepseek": "https://api.deepseek.com",
+	"deepseek-official": "https://api.deepseek.com",
+	"moonshot": "https://api.moonshot.cn/v1",
+	"kimi-coding": "https://api.moonshot.cn/v1",
+	"openai": "https://api.openai.com/v1",
+	"anthropic": "https://api.anthropic.com",
+	"zhipu": "https://open.bigmodel.cn/api/paas/v4",
+	"minimax": "https://api.minimax.chat/v1",
+	"stepfun": "https://api.stepfun.com/v1",
+	"siliconflow": "https://api.siliconflow.cn/v1",
+	"openrouter": "https://openrouter.ai/api/v1",
+	"xai": "https://api.x.ai/v1",
+	"aliyun-coding": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+	"qwen-token-plan": "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1"
+};
+function hostOf(url) {
+	const u = text(url).trim();
+	if (!u) return "";
+	try {
+		return new URL(u).host;
+	} catch {
+		return u.replace(/^https?:\/\//, "").split("/")[0];
+	}
+}
+function createUsageHub(dataDir) {
+	const root = resolve(dataDir, "usage");
+	const settingsFile = join(root, "settings.json");
+	const eventsFile = join(root, "events.jsonl");
+	const stateFile = join(root, "catalog.json");
+	mkdirSync(root, { recursive: true });
+	const disk = loadJson(settingsFile, {});
+	const catalog = loadJson(stateFile, {});
+	const settings = {
+		...DEFAULT_SETTINGS,
+		...disk.settings || {},
+		...catalog.settings || {}
+	};
+	let pricing = Array.isArray(catalog.pricing) ? catalog.pricing : [];
+	const machines = catalog.machines || {};
+	const events = loadEvents(eventsFile);
+	const saveCatalog = () => saveJson(stateFile, {
+		version: VERSION,
+		settings,
+		pricing,
+		machines,
+		meta: { updatedAt: now() }
+	});
+	const metrics = (list) => {
+		const out = {
+			calls: 0,
+			errors: 0,
+			inputTokens: 0,
+			outputTokens: 0,
+			cacheReadTokens: 0,
+			cacheWriteTokens: 0,
+			reasoningTokens: 0,
+			totalTokens: 0,
+			cost: 0,
+			costInput: 0,
+			costOutput: 0,
+			costCacheRead: 0,
+			costCacheWrite: 0,
+			costReasoning: 0,
+			pricedCalls: 0,
+			durationMs: 0,
+			ttftMs: 0,
+			ttftCount: 0,
+			speed: 0,
+			speedCount: 0,
+			contextPeakTokens: 0,
+			contextWindowTokens: 0
+		};
+		for (const e of list) {
+			const c = eventCost(e, pricing, settings.timezone);
+			out.calls += 1;
+			out.errors += statusIsError(e.status) ? 1 : 0;
+			out.inputTokens += safeNumber(e.inputTokens);
+			out.outputTokens += safeNumber(e.outputTokens);
+			out.cacheReadTokens += safeNumber(e.cacheReadTokens);
+			out.cacheWriteTokens += safeNumber(e.cacheWriteTokens);
+			out.reasoningTokens += safeNumber(e.reasoningTokens);
+			out.totalTokens += safeNumber(e.totalTokens);
+			out.cost += c.total;
+			out.costInput += safeNumber(c.input);
+			out.costOutput += safeNumber(c.output);
+			out.costCacheRead += safeNumber(c.cacheRead);
+			out.costCacheWrite += safeNumber(c.cacheWrite);
+			out.costReasoning += safeNumber(c.reasoning);
+			out.pricedCalls += c.known ? 1 : 0;
+			out.durationMs += safeNumber(e.durationMs);
+			if (e.ttftMs !== null && e.ttftMs !== void 0) {
+				out.ttftMs += safeNumber(e.ttftMs);
+				out.ttftCount += 1;
+			}
+			if (e.tokensPerSec !== null && e.tokensPerSec !== void 0) {
+				out.speed += safeNumber(e.tokensPerSec);
+				out.speedCount += 1;
+			}
+			out.contextPeakTokens = Math.max(out.contextPeakTokens, safeNumber(e.contextPeakTokens));
+			out.contextWindowTokens = Math.max(out.contextWindowTokens, safeNumber(e.contextWindowTokens));
+		}
+		return {
+			...out,
+			errorRate: out.calls ? out.errors / out.calls : 0,
+			avgTtftMs: out.ttftCount ? out.ttftMs / out.ttftCount : null,
+			avgTokensPerSec: out.speedCount ? out.speed / out.speedCount : null,
+			costKnown: out.calls > 0 && out.pricedCalls === out.calls
+		};
+	};
+	const valueFor = (event, dimension, timezone) => {
+		const parts = dateParts(event.ts, timezone || settings.timezone);
+		if (dimension === "date") return parts.date;
+		if (dimension === "hour") return `${parts.date} ${String(parts.hour).padStart(2, "0")}:00`;
+		if (dimension === "machine" || dimension === "workspace") return event.machine || "unknown";
+		if (dimension === "vendor") return event.vendor;
+		if (dimension === "model") return event.model;
+		if (dimension === "session") return event.rootSessionId || event.sessionId;
+		if (dimension === "agent") return event.origin === "subagent" || finite(event.delegationDepth) > 0 ? "subagent" : "user";
+		return "all";
+	};
+	function aggregateRows(list, dimensions, timezone) {
+		const map = /* @__PURE__ */ new Map();
+		for (const event of list) {
+			const keyParts = dimensions.map((d) => valueFor(event, d, timezone));
+			const key = keyParts.join("\0") || "all";
+			if (!map.has(key)) map.set(key, {
+				key,
+				dimensions: Object.fromEntries(dimensions.map((d, i) => [d, keyParts[i]])),
+				items: []
+			});
+			map.get(key).items.push(event);
+		}
+		return [...map.values()].map((row) => ({
+			...row.dimensions,
+			metrics: metrics(row.items)
+		})).sort((a, b) => String(a.date || a.vendor || a.model || "").localeCompare(String(b.date || b.vendor || b.model || "")));
+	}
+	function hierarchy(list, timezone) {
+		const levels = [
+			"date",
+			"machine",
+			"vendor",
+			"model"
+		];
+		const SORTED = /* @__PURE__ */ new Set([
+			"date",
+			"vendor",
+			"model"
+		]);
+		const build = (items, depth) => {
+			const level = levels[depth];
+			const groups = /* @__PURE__ */ new Map();
+			for (const event of items) {
+				const value = valueFor(event, level, timezone);
+				let bucket = groups.get(value);
+				if (!bucket) {
+					bucket = [];
+					groups.set(value, bucket);
+				}
+				bucket.push(event);
+			}
+			let entries = [...groups.entries()];
+			if (SORTED.has(level)) entries = entries.sort((a, b) => String(a[0] ?? "").localeCompare(String(b[0] ?? "")));
+			return entries.map(([value, bucket]) => ({
+				level,
+				key: value,
+				label: value,
+				metrics: metrics(bucket),
+				children: depth + 1 < levels.length ? build(bucket, depth + 1) : []
+			}));
+		};
+		return build(list, 0);
+	}
+	const filterEvents = (query) => {
+		const from = query.get("from") ? Date.parse(String(query.get("from"))) : 0;
+		const to = query.get("to") ? Date.parse(String(query.get("to"))) + DAY : Date.now() + DAY;
+		const machine = query.get("machine") || query.get("workspaceId") || "";
+		const vendor = query.get("vendor") || "";
+		const model = query.get("model") || "";
+		return [...events.values()].filter((e) => e.ts >= from && e.ts < to).filter((e) => (!machine || (e.machine || "unknown") === machine) && (!vendor || e.vendor === vendor) && (!model || e.model === model));
+	};
+	function csv(list, timezone) {
+		const header = [
+			"date",
+			"hour",
+			"machine",
+			"vendor",
+			"model",
+			"status",
+			"calls",
+			"inputTokens",
+			"outputTokens",
+			"cacheReadTokens",
+			"cacheWriteTokens",
+			"reasoningTokens",
+			"totalTokens",
+			"estimatedCost",
+			"currency",
+			"durationMs",
+			"ttftMs",
+			"tokensPerSec",
+			"contextPeakTokens",
+			"contextWindowTokens"
+		];
+		const esc = (value) => {
+			const s = String(value ?? "");
+			return /^[=+\-@]/.test(s) ? "'" + s : /[",\n]/.test(s) ? "\"" + s.replaceAll("\"", "\"\"") + "\"" : s;
+		};
+		const lines = [header.join(",")];
+		for (const e of list) {
+			const p = dateParts(e.ts, timezone || settings.timezone);
+			const c = eventCost(e, pricing, timezone || settings.timezone);
+			lines.push([
+				p.date,
+				p.hour,
+				e.machine,
+				e.vendor,
+				e.model,
+				e.status,
+				1,
+				e.inputTokens,
+				e.outputTokens,
+				e.cacheReadTokens,
+				e.cacheWriteTokens,
+				e.reasoningTokens,
+				e.totalTokens,
+				c.total,
+				c.currency,
+				e.durationMs,
+				e.ttftMs ?? "",
+				e.tokensPerSec ?? "",
+				e.contextPeakTokens,
+				e.contextWindowTokens
+			].map(esc).join(","));
+		}
+		return "﻿" + lines.join("\n") + "\n";
+	}
+	const touchMachine = (id) => {
+		if (!machines[id]) machines[id] = {
+			id,
+			title: id,
+			firstSeenAt: now(),
+			lastSeenAt: null
+		};
+		machines[id].lastSeenAt = now();
+	};
+	function addEvent(event) {
+		const previous = events.get(event.id);
+		events.set(event.id, event);
+		if (!previous || JSON.stringify(previous) !== JSON.stringify(event)) appendEvent(eventsFile, event);
+	}
+	function json(res, status, data) {
+		res.writeHead(status, {
+			"content-type": "application/json; charset=utf-8",
+			"cache-control": "no-store"
+		});
+		res.end(JSON.stringify(data));
+	}
+	const response = (data, meta = {}) => ({
+		ok: true,
+		data,
+		meta: {
+			schemaVersion: VERSION,
+			generatedAt: now(),
+			...meta
+		}
+	});
+	const errorResponse = (message, code = "BAD_REQUEST") => ({
+		ok: false,
+		error: {
+			code,
+			message
+		},
+		meta: {
+			schemaVersion: VERSION,
+			generatedAt: now()
+		}
+	});
+	async function readBody(req) {
+		return new Promise((resolveBody) => {
+			let body = "";
+			req.on("data", (chunk) => {
+				body += String(chunk);
+				if (body.length > 4e6) body = body.slice(0, 4e6);
+			});
+			req.on("end", () => {
+				try {
+					resolveBody(JSON.parse(body || "{}"));
+				} catch {
+					resolveBody({});
+				}
+			});
+			req.on("error", () => resolveBody({}));
+		});
+	}
+	async function handle(req, res, opts) {
+		const url = new URL(req.url || "/", "http://localhost");
+		const path = url.pathname.slice(16) || "/";
+		try {
+			if (req.method === "POST" && path === "/ingest") {
+				const token = text(req.headers["x-ingest-token"]).trim();
+				const machine = opts.machineOfToken?.(token) ?? null;
+				if (!machine) return json(res, 401, errorResponse("上报令牌无效", "UNAUTHORIZED"));
+				const body = await readBody(req);
+				const list = Array.isArray(body) ? body : Array.isArray(body?.events) ? body.events : [];
+				if (!list.length) return json(res, 400, errorResponse("events 为空或不是数组"));
+				let accepted = 0;
+				let duplicated = 0;
+				let rejected = 0;
+				for (const raw of list) {
+					const event = normalizeExternalEvent(raw, machine);
+					if (!event) {
+						rejected += 1;
+						continue;
+					}
+					if (events.has(event.id)) {
+						duplicated += 1;
+						continue;
+					}
+					addEvent(event);
+					accepted += 1;
+				}
+				if (accepted > 0) {
+					touchMachine(machine);
+					saveCatalog();
+				}
+				return json(res, 200, response({
+					accepted,
+					duplicated,
+					rejected,
+					machine,
+					total: events.size
+				}));
+			}
+			if (req.method === "DELETE" && path === "/ingest") {
+				if (!opts.isAdmin) return json(res, 403, errorResponse("仅管理员可撤回", "FORBIDDEN"));
+				const body = await readBody(req);
+				const ids = Array.isArray(body.ids) ? new Set(body.ids.map((x) => text(x))) : null;
+				const source = text(body.source).trim();
+				const machine = text(body.machine).trim();
+				if (!ids && !source && !machine) return json(res, 400, errorResponse("需要 ids / source / machine"));
+				const before = events.size;
+				for (const [id, event] of [...events]) if (ids && ids.has(id) || source && event.source === source || machine && event.machine === machine) events.delete(id);
+				const removed = before - events.size;
+				if (removed) compactEvents(eventsFile, events);
+				return json(res, 200, response({
+					removed,
+					total: events.size
+				}));
+			}
+			if (req.method === "GET" && path === "/health") return json(res, 200, response({
+				status: "ok",
+				collecting: false,
+				hub: true,
+				events: events.size,
+				machines: Object.keys(machines).length,
+				pricing: pricing.length,
+				storage: { directory: root }
+			}));
+			if (req.method === "GET" && path === "/settings") return json(res, 200, response(settings));
+			if (req.method === "PUT" && path === "/settings") {
+				if (!opts.isAdmin) return json(res, 403, errorResponse("仅管理员可改设置", "FORBIDDEN"));
+				Object.assign(settings, await readBody(req));
+				saveCatalog();
+				return json(res, 200, response(settings));
+			}
+			if (req.method === "GET" && path === "/workspaces") return json(res, 200, response(Object.values(machines).map((m) => ({
+				id: m.id,
+				path: m.id,
+				title: m.title
+			}))));
+			if (req.method === "GET" && path === "/projects") return json(res, 200, response(Object.values(machines).map((m) => ({
+				id: "project-" + hash(m.id),
+				workspacePath: m.id,
+				rootPath: m.id,
+				name: m.title,
+				source: "default",
+				enabled: true
+			}))));
+			if (req.method === "GET" && path === "/pricing") return json(res, 200, response(pricing));
+			if (req.method === "POST" && path === "/pricing") {
+				if (!opts.isAdmin) return json(res, 403, errorResponse("仅管理员可改定价", "FORBIDDEN"));
+				const p = normalizePrice(await readBody(req), null, settings.currency);
+				if (!p.vendor) return json(res, 400, errorResponse("供应商不能为空"));
+				if (p.effectiveFrom && p.effectiveTo && p.effectiveFrom > p.effectiveTo) return json(res, 400, errorResponse("生效起始日期不能晚于截止日期"));
+				pricing = [...pricing.filter((x) => x.id !== p.id), p];
+				saveCatalog();
+				return json(res, 200, response(p));
+			}
+			if (req.method === "PUT" && path === "/pricing") {
+				if (!opts.isAdmin) return json(res, 403, errorResponse("仅管理员可改定价", "FORBIDDEN"));
+				const body = await readBody(req);
+				const id = text(body.id).trim();
+				const existing = pricing.find((x) => x.id === id);
+				if (!existing) return json(res, 404, errorResponse("定价条目不存在", "NOT_FOUND"));
+				const p = normalizePrice(body, existing, settings.currency);
+				if (!p.vendor) return json(res, 400, errorResponse("供应商不能为空"));
+				if (p.effectiveFrom && p.effectiveTo && p.effectiveFrom > p.effectiveTo) return json(res, 400, errorResponse("生效起始日期不能晚于截止日期"));
+				pricing = pricing.map((x) => x.id === id ? p : x);
+				saveCatalog();
+				return json(res, 200, response(p));
+			}
+			if (req.method === "DELETE" && path === "/pricing") {
+				if (!opts.isAdmin) return json(res, 403, errorResponse("仅管理员可改定价", "FORBIDDEN"));
+				const body = await readBody(req);
+				pricing = pricing.filter((p) => p.id !== text(body.id));
+				saveCatalog();
+				return json(res, 200, response({ deleted: true }));
+			}
+			if (req.method === "GET" && path === "/catalog") {
+				const byVendor = /* @__PURE__ */ new Map();
+				const touch = (id) => {
+					if (!byVendor.has(id)) byVendor.set(id, {
+						id,
+						displayName: id,
+						baseURL: "",
+						host: "",
+						api: "",
+						apiKeyEnv: "",
+						configured: false,
+						inferred: false,
+						calls: 0,
+						firstSeen: null,
+						lastSeen: null,
+						models: /* @__PURE__ */ new Map()
+					});
+					return byVendor.get(id);
+				};
+				for (const raw of events.values()) {
+					const v = touch(text(raw.vendor, "unknown"));
+					if (!v.baseURL && WELL_KNOWN_HOSTS[v.id]) {
+						v.baseURL = WELL_KNOWN_HOSTS[v.id];
+						v.host = hostOf(v.baseURL);
+						v.inferred = true;
+					}
+					v.calls += 1;
+					const ts = text(raw.ts) || null;
+					if (ts && (!v.lastSeen || ts > v.lastSeen)) v.lastSeen = ts;
+					if (ts && (!v.firstSeen || ts < v.firstSeen)) v.firstSeen = ts;
+					const model = text(raw.model, "unknown");
+					if (!v.models.has(model)) v.models.set(model, {
+						id: model,
+						calls: 0,
+						configured: false,
+						lastSeen: null
+					});
+					const m = v.models.get(model);
+					m.calls += 1;
+					if (ts && (!m.lastSeen || ts > m.lastSeen)) m.lastSeen = ts;
+				}
+				const vendors = [...byVendor.values()].map((v) => ({
+					...v,
+					models: [...v.models.values()].sort((a, b) => b.calls - a.calls || a.id.localeCompare(b.id))
+				})).sort((a, b) => b.calls - a.calls || a.id.localeCompare(b.id));
+				return json(res, 200, response({ vendors }));
+			}
+			if (req.method === "GET" && path === "/overview") {
+				const list = filterEvents(url.searchParams);
+				const timezone = url.searchParams.get("tz") || settings.timezone;
+				const totals = metrics(list);
+				const groupByParam = url.searchParams.get("groupBy") || "";
+				const rows = groupByParam ? aggregateRows(list, groupByParam.split(",").filter(Boolean), timezone) : [];
+				const machineTotals = aggregateRows(list, ["machine"], timezone);
+				const vendorTotals = aggregateRows(list, ["vendor"], timezone);
+				const machineModelTotals = aggregateRows(list, ["machine", "model"], timezone);
+				return json(res, 200, response({
+					totals,
+					rows,
+					workspaceTotals: machineTotals,
+					vendorTotals,
+					workspaceModelTotals: machineModelTotals,
+					machineTotals
+				}));
+			}
+			if (req.method === "GET" && path === "/hierarchy") {
+				const list = filterEvents(url.searchParams);
+				return json(res, 200, response({
+					totals: metrics(list),
+					tree: hierarchy(list, url.searchParams.get("tz") || settings.timezone)
+				}));
+			}
+			if (req.method === "GET" && path === "/timeseries") {
+				const list = filterEvents(url.searchParams);
+				const bucket = url.searchParams.get("bucket") === "hour" ? "hour" : "date";
+				return json(res, 200, response({
+					bucket,
+					rows: aggregateRows(list, [bucket], url.searchParams.get("tz") || settings.timezone)
+				}));
+			}
+			if (req.method === "GET" && path === "/heatmap") {
+				const list = filterEvents(url.searchParams);
+				const metric = [
+					"calls",
+					"totalTokens",
+					"cost",
+					"errors"
+				].includes(String(url.searchParams.get("metric"))) ? String(url.searchParams.get("metric")) : "calls";
+				const rows = aggregateRows(list, ["date"], url.searchParams.get("tz") || settings.timezone).map((r) => ({
+					date: r.date,
+					value: r.metrics[metric] || 0,
+					metrics: r.metrics
+				}));
+				return json(res, 200, response({
+					metric,
+					days: rows
+				}));
+			}
+			if (req.method === "GET" && path === "/export.csv") {
+				const body = csv(filterEvents(url.searchParams), url.searchParams.get("tz") || settings.timezone);
+				res.writeHead(200, {
+					"content-type": "text/csv; charset=utf-8",
+					"content-disposition": "attachment; filename=\"usage-hub.csv\""
+				});
+				res.end(body);
+				return;
+			}
+			return json(res, 404, errorResponse("not found", "NOT_FOUND"));
+		} catch (error) {
+			return json(res, 400, errorResponse(String(error?.message || error)));
+		}
+	}
+	saveCatalog();
+	return {
+		handle,
+		machineList: () => Object.values(machines).map((m) => ({
+			id: m.id,
+			title: m.title,
+			lastSeenAt: m.lastSeenAt,
+			events: [...events.values()].filter((e) => e.machine === m.id).length
+		})),
+		eventsCount: () => events.size
+	};
+}
 //#endregion
 //#region server/index.ts
 /**
@@ -906,6 +1721,13 @@ const providers = {
 	github: cfg.githubToken ? createGithubProvider(cfg.githubToken, cfg.githubApi) : void 0
 };
 const syncer = createSyncer(cfg, providers);
+const usageHub = createUsageHub(cfg.dataDir);
+const ingestTokens = /* @__PURE__ */ new Map();
+for (const pair of cfg.usageIngestTokens.split(",").map((s) => s.trim()).filter(Boolean)) {
+	const idx = pair.indexOf(":");
+	if (idx > 0) ingestTokens.set(pair.slice(idx + 1), pair.slice(0, idx));
+}
+const machineOfToken = (token) => ingestTokens.get(token) ?? null;
 function send(res, code, body, extraHeaders = {}) {
 	const payload = JSON.stringify(body);
 	res.writeHead(code, {
@@ -1374,6 +2196,24 @@ async function handleApi(req, res) {
 			configured: Boolean(providers.github?.configured)
 		}
 	} });
+	if (method === "GET" && path === "/workspaces") return ok(res, { workspaces: usageHub.machineList().map((m) => ({
+		id: m.id,
+		path: m.id,
+		title: m.title
+	})) });
+	if (method === "POST" && path === "/archive") {
+		let git = { added: 0 };
+		try {
+			git = await syncAllProjects();
+		} catch {}
+		return ok(res, {
+			archived: 0,
+			unassigned: 0,
+			gitAdded: git.added,
+			repos: 0,
+			skipped: false
+		});
+	}
 	if (method === "POST" && path === "/project") {
 		const body = await readBody(req);
 		return ok(res, { project: store.create(body) });
@@ -1394,9 +2234,18 @@ async function handleApi(req, res) {
 	if (method === "GET" && path === "/project/repos") {
 		const id = String(url.searchParams.get("id") ?? "");
 		const p = store.find(id);
-		const summaries = await Promise.all(p.repos.map((r) => getRepoSummaryCached(r)));
+		const repos = (await Promise.all(p.repos.map((r) => getRepoSummaryCached(r)))).map((s) => ({
+			...s,
+			name: s.fullName,
+			path: s.htmlUrl || s.fullName,
+			branch: s.defaultBranch || "",
+			dirty: 0,
+			ahead: 0,
+			behind: 0
+		}));
 		return ok(res, {
-			repos: summaries,
+			repos,
+			pinned: [],
 			lastGitSyncAt: p.lastGitSyncAt ?? null
 		});
 	}
@@ -1442,7 +2291,19 @@ const server = createServer((req, res) => {
 	(async () => {
 		try {
 			if (serveStatic(req, res)) return;
-			if ((req.url ?? "").startsWith(API_PREFIX)) {
+			const urlPath = (req.url ?? "/").split("?")[0];
+			if (urlPath.startsWith("/usage-analytics")) {
+				const session = auth.checkSession(readCookie(req, COOKIE_NAME));
+				return await usageHub.handle(req, res, {
+					isAdmin: Boolean(session && session.role === "admin"),
+					machineOfToken
+				});
+			}
+			if (urlPath.startsWith("/dsh-project-hub/api")) {
+				req.url = "/api" + urlPath.slice(20) + ((req.url ?? "").includes("?") ? "?" + (req.url ?? "").split("?")[1] : "");
+				return await handleApi(req, res);
+			}
+			if (urlPath.startsWith(API_PREFIX)) {
 				await handleApi(req, res);
 				return;
 			}
@@ -1460,6 +2321,7 @@ server.listen(cfg.port, "0.0.0.0", () => {
 	console.log(`[project-hub] 数据目录: ${cfg.dataDir}`);
 	console.log(`[project-hub] Gitee 令牌: ${providers.gitee ? "已配置" : "未配置（Gitee 同步已禁用）"}`);
 	console.log(`[project-hub] GitHub 令牌: ${providers.github ? "已配置" : "未配置（GitHub 同步已禁用）"}`);
+	console.log(`[project-hub] 用量中枢: /usage-analytics 已挂载；上报机器 ${ingestTokens.size} 台（令牌${ingestTokens.size ? "" : "未"}配置）`);
 	if (cfg.syncIntervalMin > 0) console.log(`[project-hub] 定时同步: 每 ${cfg.syncIntervalMin} 分钟`);
 	scheduleSync();
 });

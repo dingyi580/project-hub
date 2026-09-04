@@ -8,6 +8,7 @@ import { commitText, createSyncer } from './git-sync'
 import { createGiteeProvider } from './providers/gitee'
 import { createGithubProvider } from './providers/github'
 import type { GitProvider } from './providers/types'
+import { USAGE_API, createUsageHub } from './usage'
 
 /**
  * project-hub 独立服务：
@@ -31,6 +32,15 @@ const providers: Partial<Record<string, GitProvider>> = {
   github: cfg.githubToken ? createGithubProvider(cfg.githubToken, cfg.githubApi) : undefined,
 }
 const syncer = createSyncer(cfg, providers)
+
+// 用量统计中枢（对齐 dsh usage-analytics）：机器令牌表
+const usageHub = createUsageHub(cfg.dataDir)
+const ingestTokens = new Map<string, string>()
+for (const pair of cfg.usageIngestTokens.split(',').map((s) => s.trim()).filter(Boolean)) {
+  const idx = pair.indexOf(':')
+  if (idx > 0) ingestTokens.set(pair.slice(idx + 1), pair.slice(0, idx))
+}
+const machineOfToken = (token: string): string | null => ingestTokens.get(token) ?? null
 
 // ═══ 小帮手 ═══
 
@@ -558,6 +568,18 @@ async function handleApi(req: IncomingMessage, res: ServerResponse): Promise<voi
     })
   }
 
+  // dsh 前端兼容：工作区在服务器上不存在（项目绑的是远端仓库），返回机器列表作占位
+  if (method === 'GET' && path === '/workspaces') {
+    return ok(res, { workspaces: usageHub.machineList().map((m) => ({ id: m.id, path: m.id, title: m.title })) })
+  }
+
+  // dsh 前端兼容：会话归档在服务器上没有对象，空转成功
+  if (method === 'POST' && path === '/archive') {
+    let git: { added: number } = { added: 0 }
+    try { git = await syncAllProjects() } catch { /* 同步失败不影响应答 */ }
+    return ok(res, { archived: 0, unassigned: 0, gitAdded: git.added, repos: 0, skipped: false })
+  }
+
   if (method === 'POST' && path === '/project') {
     const body = await readBody(req)
     return ok(res, { project: store.create(body) })
@@ -583,8 +605,19 @@ async function handleApi(req: IncomingMessage, res: ServerResponse): Promise<voi
     const id = String(url.searchParams.get('id') ?? '')
     const p = store.find(id)
     const summaries = await Promise.all(p.repos.map((r) => getRepoSummaryCached(r)))
+    // dsh 前端兼容字段：path/name/branch/dirty/ahead/behind（dsh 客户端按这些渲染仓库卡）
+    const repos = summaries.map((s: any) => ({
+      ...s,
+      name: s.fullName,
+      path: s.htmlUrl || s.fullName,
+      branch: s.defaultBranch || '',
+      dirty: 0,
+      ahead: 0,
+      behind: 0,
+    }))
     return ok(res, {
-      repos: summaries,
+      repos,
+      pinned: [],
       lastGitSyncAt: p.lastGitSyncAt ?? null,
     })
   }
@@ -627,7 +660,24 @@ const server = createServer((req, res) => {
   void (async () => {
     try {
       if (serveStatic(req, res)) return
-      if ((req.url ?? '').startsWith(API_PREFIX)) {
+
+      // 用量统计中枢：/usage-analytics/*（ingest 走机器令牌，其余走面板会话）
+      const urlPath = (req.url ?? '/').split('?')[0]
+      if (urlPath.startsWith(USAGE_API)) {
+        const session = auth.checkSession(readCookie(req, COOKIE_NAME))
+        return await usageHub.handle(req, res, {
+          isAdmin: Boolean(session && session.role === 'admin'),
+          machineOfToken,
+        })
+      }
+
+      // 兼容别名：dsh 前端原生的 /dsh-project-hub/api/* → 本服务 /api/*
+      if (urlPath.startsWith('/dsh-project-hub/api')) {
+        req.url = '/api' + urlPath.slice('/dsh-project-hub/api'.length) + ((req.url ?? '').includes('?') ? '?' + (req.url ?? '').split('?')[1] : '')
+        return await handleApi(req, res)
+      }
+
+      if (urlPath.startsWith(API_PREFIX)) {
         await handleApi(req, res)
         return
       }
@@ -646,6 +696,7 @@ server.listen(cfg.port, '0.0.0.0', () => {
   console.log(`[project-hub] 数据目录: ${cfg.dataDir}`)
   console.log(`[project-hub] Gitee 令牌: ${providers.gitee ? '已配置' : '未配置（Gitee 同步已禁用）'}`)
   console.log(`[project-hub] GitHub 令牌: ${providers.github ? '已配置' : '未配置（GitHub 同步已禁用）'}`)
+  console.log(`[project-hub] 用量中枢: /usage-analytics 已挂载；上报机器 ${ingestTokens.size} 台（令牌${ingestTokens.size ? '' : '未'}配置）`)
   if (cfg.syncIntervalMin > 0) console.log(`[project-hub] 定时同步: 每 ${cfg.syncIntervalMin} 分钟`)
   scheduleSync()
 })

@@ -5,6 +5,7 @@ node_modules/
 .DS_Store
 .env
 data/
-variants/
+variants/*
+!variants/ui-stellar/
 deploy-stage/
 gallery.html
