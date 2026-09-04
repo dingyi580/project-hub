@@ -811,6 +811,8 @@ function ensureStyles(): void {
       color: #eed299; font-weight: 700; font-size: 11px; letter-spacing: 0.05em;
       border-bottom: 1px solid rgba(225, 207, 170, 0.25); background: rgba(9, 19, 51, 0.5);
     }
+    .dsh-ph-ua .dsh-ua-table th[data-sortable] { cursor: pointer; user-select: none; }
+    .dsh-ph-ua .dsh-ua-table th[data-sortable]:hover { color: #fff; }
 
     /* 树形节点 */
     .dsh-ph-ua .dsh-ua-tree { border-left: 1px solid rgba(225, 207, 170, 0.3); margin: 6px 0 0 14px; }
@@ -1200,26 +1202,60 @@ function renderUaTree(body: HTMLElement, nodes: any[]): void {
   for (const node of nodes) body.appendChild(uaTreeNode(node, 0))
 }
 
+/** 汇总表的列定义。取值与格式化跟原来逐列一致，排序只是多挂了 sort/numeric 两个属性。 */
+const UA_TABLE_COLUMNS: Array<{ label: string; numeric: boolean; cell: (r: any) => any; sort: (r: any) => any }> = [
+  { label: '供应商', numeric: false, cell: (r) => r.vendor || '—', sort: (r) => String(r.vendor || '') },
+  { label: '模型', numeric: false, cell: (r) => r.model || '—', sort: (r) => String(r.model || '') },
+  { label: '调用', numeric: true, cell: (r) => uaFmt(r.metrics.calls), sort: (r) => r.metrics?.calls },
+  { label: 'Token', numeric: true, cell: (r) => uaFmt(r.metrics.totalTokens), sort: (r) => r.metrics?.totalTokens },
+  { label: '输入', numeric: true, cell: (r) => uaFmt(r.metrics.inputTokens), sort: (r) => r.metrics?.inputTokens },
+  { label: '输出', numeric: true, cell: (r) => uaFmt(r.metrics.outputTokens), sort: (r) => r.metrics?.outputTokens },
+  { label: '缓存', numeric: true, cell: (r) => uaFmt(r.metrics.cacheReadTokens), sort: (r) => r.metrics?.cacheReadTokens },
+  { label: '推理', numeric: true, cell: (r) => uaFmt(r.metrics.reasoningTokens), sort: (r) => r.metrics?.reasoningTokens },
+  { label: '成本', numeric: true, cell: (r) => uaMoney(r.metrics.cost), sort: (r) => r.metrics?.cost },
+]
+
+// 排序状态放模块级：刷新（切范围/切口径）会重建表格，状态得跨重建活着。
+let uaTableSort: { index: number; dir: 1 | -1 } | null = null
+
 function renderUaTable(body: HTMLElement, rows: any[]): void {
   body.textContent = ''
   const table = document.createElement('table')
   table.className = 'dsh-ua-table'
-  const headers = ['供应商', '模型', '调用', 'Token', '输入', '输出', '缓存', '推理', '成本']
   const tr = document.createElement('tr')
-  headers.forEach((h) => {
+  UA_TABLE_COLUMNS.forEach((col, index) => {
     const th = document.createElement('th')
-    th.textContent = h
+    const active = uaTableSort?.index === index
+    th.textContent = active ? col.label + (uaTableSort!.dir > 0 ? ' ▲' : ' ▼') : col.label
+    th.dataset.sortable = '1'
+    th.title = active ? '再次点击反转，第三次恢复默认顺序' : '点击按此列排序'
+    th.addEventListener('click', () => {
+      // 数字列先降序（大的先看），文本列先升序；同列再点反转，反转后再点回到默认顺序。
+      if (!active) uaTableSort = { index, dir: col.numeric ? -1 : 1 }
+      else if (uaTableSort!.dir === (col.numeric ? -1 : 1)) uaTableSort = { index, dir: col.numeric ? 1 : -1 }
+      else uaTableSort = null
+      renderUaTable(body, rows)
+    })
     tr.appendChild(th)
   })
   table.appendChild(document.createElement('thead')).appendChild(tr)
+
+  let list = rows || []
+  if (uaTableSort) {
+    const col = UA_TABLE_COLUMNS[uaTableSort.index]
+    const dir = uaTableSort.dir
+    list = list.slice().sort((a, b) => {
+      if (col.numeric) return ((Number(col.sort(a)) || 0) - (Number(col.sort(b)) || 0)) * dir
+      return String(col.sort(a)).localeCompare(String(col.sort(b)), 'zh-Hans-CN') * dir
+    })
+  }
+
   const tb = document.createElement('tbody')
-  ;(rows || []).forEach((r) => {
+  list.forEach((r) => {
     const row = document.createElement('tr')
-    ;[r.vendor || '—', r.model || '—', uaFmt(r.metrics.calls), uaFmt(r.metrics.totalTokens),
-      uaFmt(r.metrics.inputTokens), uaFmt(r.metrics.outputTokens), uaFmt(r.metrics.cacheReadTokens),
-      uaFmt(r.metrics.reasoningTokens), uaMoney(r.metrics.cost)].forEach((v) => {
+    UA_TABLE_COLUMNS.forEach((col) => {
       const td = document.createElement('td')
-      td.textContent = String(v)
+      td.textContent = String(col.cell(r))
       row.appendChild(td)
     })
     tb.appendChild(row)
