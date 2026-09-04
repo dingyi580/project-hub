@@ -12,6 +12,13 @@ kimi-code 运行时（daimon），逐次调用写在
 - `usageScope` 只有 turn（增量），没有累计值，所以不存在 Codex 那种高水位虚高。
 - step.end 的 uuid 全局唯一，直接做去重键。
 
+老版（protocol 1.10，2026-06 之前）落在另一处、格式也不同：
+  ~/.kimi/sessions/<工作区哈希>/<会话>/wire.jsonl
+每行是 {timestamp, message:{type, payload}}，用量在 `StatusUpdate.payload.token_usage`
+（字段名与新版一致），去重键用 `message_id`。子代理的调用包在
+`SubagentEvent.payload.event` 里，与顶层 StatusUpdate 的 message_id **零交集**——
+是额外的真调用，不是重复，两边都要记。这版日志里没有 model 字段，记为 unknown。
+
 与另外几个采集器共用 events.jsonl / seen.txt / .lock；投递由 collect.py --upload 统一做。
 """
 import glob
@@ -44,8 +51,18 @@ SESSION_GLOB = os.path.join(
     "**", "wire.jsonl",
 )
 
+def _legacy_roots():
+    """老版 kimi-code 的会话根（2026-06 之前）。"""
+    override = os.environ.get("KIMI_LEGACY_DIR")
+    if override:
+        return [override]
+    return [os.path.join(HOME, ".kimi", "sessions")]
+
+LEGACY_GLOB = os.path.join("*", "*", "wire.jsonl")
+
 VENDOR = "kimi-app"          # 与 DSH 网关直连的 kimi-coding 分开，不是一个渠道
 SOURCE = "kimi-app-wire"
+SOURCE_LEGACY = "kimi-app-wire-legacy"
 ID_PREFIX = "kimi:"
 OK_FINISH = {"end_turn", "tool_use", "tool_calls", "stop", "max_tokens", None, ""}
 
@@ -89,6 +106,14 @@ def wire_files():
         if not root or not os.path.isdir(root):
             continue
         for p in glob.glob(os.path.join(root, SESSION_GLOB), recursive=True):
+            yield p
+
+
+def legacy_files():
+    for root in _legacy_roots():
+        if not root or not os.path.isdir(root):
+            continue
+        for p in glob.glob(os.path.join(root, LEGACY_GLOB)):
             yield p
 
 
@@ -182,9 +207,73 @@ def to_event(step, model, workspace, conv, agent):
     }
 
 
+def legacy_to_event(payload, ts_sec, workspace, conv, agent):
+    """老版 StatusUpdate → 事件。字段名和新版一致，只是包了一层。"""
+    u = payload.get("token_usage") or {}
+    inp = int(u.get("input_other") or 0)
+    outp = int(u.get("output") or 0)
+    cr = int(u.get("input_cache_read") or 0)
+    cw = int(u.get("input_cache_creation") or 0)
+    sid = "kimi-" + (conv or "unknown")
+    is_sub = bool(agent) and agent != "main"
+    return {
+        "id": ID_PREFIX + str(payload.get("message_id")),
+        "sessionId": sid + ("-" + agent if is_sub else ""),
+        "ts": int(float(ts_sec or 0) * 1000),
+        "cwd": workspace,
+        "workspacePath": workspace,
+        "vendor": VENDOR,
+        "model": "unknown",               # 这版日志不写 model
+        "rootSessionId": sid,
+        "parentSessionId": sid if is_sub else None,
+        "delegationDepth": 1 if is_sub else 0,
+        "origin": "subagent" if is_sub else "main",
+        "inputTokens": inp,
+        "outputTokens": outp,
+        "cacheReadTokens": cr,
+        "cacheWriteTokens": cw,
+        "reasoningTokens": 0,
+        "totalTokens": inp + outp + cr + cw,
+        "calls": 1,
+        "status": "success",              # 老版没有 finishReason
+        "durationMs": 0,
+        "ttftMs": None,
+        "tokensPerSec": 0,
+        "contextPeakTokens": int(payload.get("context_tokens") or (inp + cr + cw)),
+        "contextWindowTokens": int(payload.get("max_context_tokens") or 0),
+        "turn": 0,
+        "step": 0,
+        "source": SOURCE_LEGACY,
+        "recordedAt": datetime.now(timezone.utc).isoformat(),
+    }
+
+
+def legacy_rows(rows, workspace, conv):
+    """顶层 StatusUpdate + SubagentEvent 里内嵌的那些，都要。"""
+    for d in rows:
+        m = d.get("message")
+        if not isinstance(m, dict):
+            continue
+        ts = d.get("timestamp")
+        t = m.get("type")
+        if t == "StatusUpdate":
+            pl = m.get("payload") or {}
+            if pl.get("token_usage"):
+                yield legacy_to_event(pl, ts, workspace, conv, "main")
+        elif t == "SubagentEvent":
+            outer = m.get("payload") or {}
+            ev = outer.get("event") or {}
+            if ev.get("type") != "StatusUpdate":
+                continue
+            pl = ev.get("payload") or {}
+            if pl.get("token_usage"):
+                yield legacy_to_event(pl, ts, workspace, conv, outer.get("agent_id") or "sub")
+
+
 def collect(rebuild=False):
     files = list(wire_files())
-    if not files:
+    legacy = list(legacy_files())
+    if not files and not legacy:
         return 0
     os.makedirs(OUT_DIR, exist_ok=True)
     state = load_json(STATE, {})
@@ -215,6 +304,26 @@ def collect(rebuild=False):
                 ev = dict(ev)
                 ev["_time"] = d.get("time") or 0
                 item = to_event(ev, model, workspace, conv, agent)
+                if not item["id"] or item["id"] == ID_PREFIX + "None":
+                    continue
+                if item["id"] in seen:
+                    continue
+                seen.add(item["id"])
+                seen_fh.write(item["id"] + "\n")
+                out_fh.write(json.dumps(item, ensure_ascii=False, separators=(",", ":")) + "\n")
+                added += 1
+            marks[path] = mark
+
+        # 老版目录（protocol 1.10）。共用 marks 水位表，路径不同不会撞。
+        for path in legacy:
+            parts = path.replace("\\", "/").split("/")
+            workspace = parts[-3] if len(parts) >= 3 else ""
+            conv = parts[-2] if len(parts) >= 2 else ""
+            try:
+                rows, mark = iter_events(path, int(marks.get(path) or 0))
+            except OSError:
+                continue
+            for item in legacy_rows(rows, workspace, conv):
                 if not item["id"] or item["id"] == ID_PREFIX + "None":
                     continue
                 if item["id"] in seen:
