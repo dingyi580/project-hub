@@ -1494,7 +1494,7 @@ async function renderUaHub(host: HTMLElement): Promise<void> {
     head.className = 'dsh-ua-kpis'
     head.append(
       line('落地目录', c.dir || '—'),
-      line('python3', c.python || '未找到（采集不会跑）'),
+      line('Python', c.python || (c.pythonHint ?? '未找到（采集不会跑）')),
       line('定时兜底', c.enabled ? `每 ${c.intervalMin} 分钟` : '已关闭'),
       line('已采文件', c.events ? `${(Number(c.events) / 1048576).toFixed(1)} MB` : '—'),
     )

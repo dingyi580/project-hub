@@ -7,6 +7,12 @@ export declare function shippedDir(): string;
  */
 export declare function collectorHome(): string;
 /** 找一个能用的 python3。找不到就返回空——状态里会如实报出来。 */
+/**
+ * 没找到可用 python 时给一句能照着办的话。
+ * Windows 上 `python` 常是微软商店的占位符——存在、可执行，但退出码 49、零输出，
+ * 看起来"装了"其实没装，所以单说"没找到"会让人以为是插件的问题。
+ */
+export declare function pythonHint(): string;
 export declare function findPython(): string;
 export declare function materialize(dir: string): {
     copied: string[];
@@ -58,6 +64,7 @@ export interface SourceStatus {
 export declare function collectorStatus(): {
     dir: string;
     python: string;
+    pythonHint: string;
     ready: boolean;
     events: number;
     uploadedLines: number;

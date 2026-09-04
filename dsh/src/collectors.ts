@@ -56,6 +56,17 @@ function writeAtomic(path: string, text: string): void {
 }
 
 /** 找一个能用的 python3。找不到就返回空——状态里会如实报出来。 */
+/**
+ * 没找到可用 python 时给一句能照着办的话。
+ * Windows 上 `python` 常是微软商店的占位符——存在、可执行，但退出码 49、零输出，
+ * 看起来"装了"其实没装，所以单说"没找到"会让人以为是插件的问题。
+ */
+export function pythonHint(): string {
+  return process.platform === 'win32'
+    ? '没找到可用的 Python 3（试过 python / python3 / py）。注意 Windows 自带的 python 可能是微软商店占位符——能执行但退出码 49、无输出，那不算装了。去 python.org 装一个，勾上 Add to PATH，再重启 DSH。'
+    : '没找到可用的 Python 3（试过 python3 及常见路径）。装一个再重启 DSH。'
+}
+
 export function findPython(): string {
   const candidates = process.platform === 'win32'
     ? ['python', 'python3', 'py']
@@ -204,7 +215,7 @@ export interface RunResult { ok: boolean; output: string; collected?: Record<str
 
 export function runCollectors(dir: string, python: string, timeoutMs = 180_000): Promise<RunResult> {
   return new Promise((resolve) => {
-    if (!python) return resolve({ ok: false, output: '没找到 python3' })
+    if (!python) return resolve({ ok: false, output: pythonHint() })
     const child = spawn(python, [join(dir, 'collect_all.py')], {
       env: { ...process.env, CLAUDE_USAGE_DIR: dir },
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -248,7 +259,7 @@ export function provision(port: number): ProvisionReport {
     python,
     copied,
     missing,
-    claude: python ? ensureClaudeHooks(dir, python) : { changed: false, detail: '缺 python3，未注册' },
+    claude: python ? ensureClaudeHooks(dir, python) : { changed: false, detail: pythonHint() },
     codex: ensureCodexNotify(dir),
   }
 }
@@ -264,7 +275,7 @@ export interface SourceStatus {
 }
 
 export function collectorStatus(): {
-  dir: string; python: string; ready: boolean; events: number; uploadedLines: number; sources: SourceStatus[]
+  dir: string; python: string; pythonHint: string; ready: boolean; events: number; uploadedLines: number; sources: SourceStatus[]
 } {
   const dir = collectorHome()
   const python = findPython()
@@ -330,5 +341,5 @@ export function collectorStatus(): {
     else s.note = '正常'
   }
   const ready = Boolean(python) && SCRIPTS.every((n) => existsSync(join(dir, n)))
-  return { dir, python, ready, events, uploadedLines: Number(state.uploadedLines ?? 0), sources }
+  return { dir, python, pythonHint: python ? '' : pythonHint(), ready, events, uploadedLines: Number(state.uploadedLines ?? 0), sources }
 }

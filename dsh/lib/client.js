@@ -1511,7 +1511,7 @@ window.__ModuleLoader__.load({
 				}
 				const head = document.createElement("div");
 				head.className = "dsh-ua-kpis";
-				head.append(line("落地目录", c.dir || "—"), line("python3", c.python || "未找到（采集不会跑）"), line("定时兜底", c.enabled ? `每 ${c.intervalMin} 分钟` : "已关闭"), line("已采文件", c.events ? `${(Number(c.events) / 1048576).toFixed(1)} MB` : "—"));
+				head.append(line("落地目录", c.dir || "—"), line("Python", c.python || (c.pythonHint ?? "未找到（采集不会跑）")), line("定时兜底", c.enabled ? `每 ${c.intervalMin} 分钟` : "已关闭"), line("已采文件", c.events ? `${(Number(c.events) / 1048576).toFixed(1)} MB` : "—"));
 				collPanel.body.appendChild(head);
 				const table = document.createElement("table");
 				table.className = "dsh-ua-table";

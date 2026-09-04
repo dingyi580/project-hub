@@ -246,6 +246,23 @@ function installInjector(home) {
   }
 }
 
+/**
+ * 走 profile 路时把 registry 里的同名登记摘掉。
+ * 两条路同时挂着会双载；注入器不在时那些登记也只是死文件。
+ */
+function purgeRegistry(home) {
+  const file = join(home, 'super-injector', 'registry.json')
+  if (!existsSync(file)) return
+  const raw = readJson(file, [])
+  const list = Array.isArray(raw) ? raw : []
+  const names = new Set(PACKAGES.map((p) => p.name))
+  const kept = list.filter((e) => !names.has(e?.name))
+  if (kept.length === list.length) return
+  backup(file, 'purge')
+  writeJson(file, kept)
+  say(`✓ 已从 ${file} 摘掉 ${list.length - kept.length} 条旧登记`)
+}
+
 // ─────────────────────────────── 主流程 ───────────────────────────────
 
 const home = dshHome()
@@ -256,16 +273,25 @@ if (!UNINSTALL) {
 
 const hasInjector = existsSync(join(home, 'plugins', 'dsh-super-injector'))
   || inProfile(home, '@dsh-external/dsh-super-injector')
-// 已经登记在 registry 里的话，卸载/重装都得走同一条路，否则摘不干净。
 const inRegistry = (readJson(join(home, 'super-injector', 'registry.json'), []) || [])
   .some((e) => PACKAGES.some((p) => p.name === e?.name))
 
-const mode = FORCE || (inRegistry ? 'injector' : hasInjector && UNINSTALL ? 'injector' : 'profile')
+// 已登记在 registry 里的**且这台机真有注入器**才继续走老路——别搬动一套正在跑的。
+// 注入器不在的机器上 registry 是死文件，里面有登记也不能认：认了就只刷时间戳，
+// 装了等于没装（2026-09-05 Windows 那台就是这么空转的）。
+const mode = FORCE || (hasInjector && inRegistry ? 'injector' : 'profile')
 say(`挂载方式：${mode === 'profile' ? 'profile bundle 静态装配' : 'super-injector 运行时注入'}`)
+if (mode === 'profile' && inRegistry && !hasInjector) {
+  say('  （registry 里有旧登记，但这台机没有 super-injector——顺手清掉）')
+}
 say('')
 
-if (mode === 'profile') installProfile(home)
-else installInjector(home)
+if (mode === 'profile') {
+  installProfile(home)
+  purgeRegistry(home)
+} else {
+  installInjector(home)
+}
 
 say('')
 if (UNINSTALL) {
