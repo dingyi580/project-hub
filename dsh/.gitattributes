@@ -1,0 +1,8 @@
+# 发货产物按字节走，别让 autocrlf 改写（Windows 上 clone 出来要能直接跑）
+lib/**        -text
+
+# 采集器脚本的换行敏感：sh 必须 LF，cmd 必须 CRLF
+collectors/*.sh   text eol=lf
+collectors/*.cmd  text eol=crlf
+collectors/*.py   text eol=lf
+scripts/*.sh      text eol=lf

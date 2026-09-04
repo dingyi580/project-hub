@@ -1,5 +1,7 @@
 node_modules/
-lib/
+# lib/ 是发货产物，随仓库入库：另一台机 clone 下来即可直接装，不需要
+# DSH 源码检出 + tsdown。只忽略 sourcemap（256K，调试才用得上）。
+lib/**/*.map
 *.tsbuildinfo
 *.tgz
 *.log

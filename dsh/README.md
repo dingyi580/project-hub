@@ -60,6 +60,52 @@ usage-analytics 不再注册任何 slot，它的三个页面由本包的面板�
 | POST `/project/delete` | 删除 `{id}` |
 | POST `/archive` | 立即跑一轮归档 |
 
+## 装到另一台机
+
+`lib/` 随仓库入库，clone 下来就是能跑的形态——**不需要** DSH 源码检出，也不需要
+tsdown / pnpm install。只有你自己改了 `src/` 才需要构建（见下节）。
+
+```bash
+git clone <repo> && cd <repo>/dsh
+node scripts/install.mjs
+```
+
+安装器只干一件事：把这两个包登记进 `~/.dsh/super-injector/registry.json`。
+
+| 包 | 作用 |
+| --- | --- |
+| `@dsh-external/dsh-project-hub` | 面板、中枢同步、采集器自动布设 |
+| `@dsh-external/dsh-usage-analytics` | `/usage-analytics/*` HTTP API，采集器上报的落地口 |
+
+两个都要，缺 usage-analytics 的话采集器上报会 404。已经由 profile 装配的包会自动跳过，
+已有的登记路径（比如为绕开空格建的软链）会原样保留，重复跑只刷时间戳。
+摘掉登记用 `node scripts/install.mjs --uninstall`（不删文件、不动采集器）。
+
+然后：
+
+1. 重启 DSH。macOS 是 launchd 托管：
+   `launchctl kickstart -k gui/$(id -u)/com.deepseek.dsh-web`
+2. 面板 →「典藏计量司」→「星槎驿站」，填中枢地址 + 面板账号密码，点接入。
+   设备码自动生成，不用手配。
+
+采集器（Claude Code / Codex / Zcode / Kimi App）在插件启动时自动布设，装了哪个采哪个，
+没装的静默跳过。状态在「星槎驿站」页往下翻。
+
+### Windows 注意
+
+* 没有 `python3` 这个命令。`findPython()` 会依次试 `python` / `python3` / `py`，
+  三个都不通就只铺脚本不采集——装个 Python 3 即可。
+* Claude Code 的 hook 用 `start /b` 形式，Codex 的 notify 用 `codex-notify.cmd`，
+  都由插件自动写入，不用手改。
+* **别用 PowerShell 的 `Set-Content -Encoding UTF8` 改 `package.json`**——它会写 BOM，
+  super-injector 的构建校验会直接拦下。要改就用 `node -e` 或别的无 BOM 工具。
+
+### 别跨机拷贝的东西
+
+采集器目录里这几个是**单机账本**，拷过去会串账：
+`events.jsonl`、`seen.txt`、`state.json`、`.lock`。
+新机让它自己从零建——历史用量本来就在中枢那边汇总。
+
 ## 构建
 
 ```sh
