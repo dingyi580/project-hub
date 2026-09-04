@@ -1,0 +1,13 @@
+# bundle 静态装配层：把项目中枢插进 profile 的插件表。
+#
+# 这条是给「没有 super-injector 的机器」用的正路——rc.8 起官方姿势就是 bundle
+# 装配（参见 profile 自己 patch 里 video-agent-host 那段：运行时注入会让 entry
+# 拿不到 fiber，boot 直接挂）。
+#
+# 本机（madison 的 MacBook）反过来：project-hub 走 super-injector 运行时注入，
+# profile 的 cordis.patch.yml 里有一条 `id: dsh-project-hub / disabled: true`
+# 专门挡住这里的自装配，防双载。别把那条删了。
+- insert:
+    - id: dsh-project-hub
+      name: '@dsh-external/dsh-project-hub'
+      config: {}

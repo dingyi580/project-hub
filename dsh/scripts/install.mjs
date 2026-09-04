@@ -1,33 +1,50 @@
 #!/usr/bin/env node
 /**
- * 一键安装：把本仓库的两个插件登记进 DSH 的 super-injector 注册表。
+ * 一键安装：把本包的两个插件挂进 DSH。
  *
- *   node scripts/install.mjs            # 安装
- *   node scripts/install.mjs --uninstall  # 卸载（只摘登记，不删文件）
+ *   node scripts/install.mjs              装（自动选路）
+ *   node scripts/install.mjs --uninstall  卸（只摘登记，不删文件、不动采集器）
+ *   node scripts/install.mjs --profile    强制走 profile bundle 装配
+ *   node scripts/install.mjs --injector   强制走 super-injector 运行时注入
  *
- * 跨平台：只用 node 内置模块，macOS / Linux / Windows 通用。
+ * 两条挂载路子，装的东西一样，区别只在谁把插件拉起来：
+ *
+ *   profile  —— DSH 原生的 bundle 静态装配。改 profile 的 package.json
+ *               （bundles + link: 依赖）再在 node_modules 里做个符号链接。
+ *               不依赖任何第三方插件，rc.8 起这是官方姿势。**默认走这条。**
+ *   injector —— 由 super-injector 运行时注入，只改它的 registry.json。
+ *               机器上有 super-injector 时才可用。
+ *
  * 装的是两个包，缺一不可：
  *   @dsh-external/dsh-project-hub      面板 + 中枢同步 + 采集器自动布设
- *   @dsh-external/dsh-usage-analytics  /usage-analytics/* HTTP API（采集器上报落地口）
+ *   @dsh-external/dsh-usage-analytics  /usage-analytics/* HTTP API（采集器上报的落地口）
  *
- * 幂等：重复跑只会刷新时间戳。super-injector 自己有 hasActiveEntry 防重，
- * 所以即便某个包已经走 profile 装配了，登记进来也不会双载。
+ * 只用 node 内置模块，macOS / Linux / Windows 通用。幂等，重复跑安全。
  */
-import { copyFileSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs'
+import {
+  copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync,
+  realpathSync, renameSync, rmSync, symlinkSync, writeFileSync,
+} from 'node:fs'
 import { homedir } from 'node:os'
-import { dirname, join, resolve } from 'node:path'
+import { dirname, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
-const UNINSTALL = process.argv.includes('--uninstall')
+const argv = process.argv.slice(2)
+const UNINSTALL = argv.includes('--uninstall')
+const FORCE = argv.includes('--profile') ? 'profile' : argv.includes('--injector') ? 'injector' : ''
 
-if (process.argv.includes('--help') || process.argv.includes('-h')) {
+if (argv.includes('--help') || argv.includes('-h')) {
   console.log([
     '用法：',
-    '  node scripts/install.mjs              登记两个插件',
-    '  node scripts/install.mjs --uninstall  摘掉登记（不删文件、不动采集器）',
+    '  node scripts/install.mjs              装（自动选路：有 super-injector 就用它，没有走 profile）',
+    '  node scripts/install.mjs --uninstall  卸（只摘登记，不删文件、不动采集器）',
+    '  node scripts/install.mjs --profile    强制走 profile bundle 装配',
+    '  node scripts/install.mjs --injector   强制走 super-injector 运行时注入',
     '',
-    '环境变量：DSH_HOME  DSH 家目录，默认 ~/.dsh',
+    '环境变量：',
+    '  DSH_HOME     DSH 家目录，默认 ~/.dsh',
+    '  DSH_PROFILE  profile 名，默认 web',
   ].join('\n'))
   process.exit(0)
 }
@@ -49,6 +66,31 @@ function dshHome() {
   return home
 }
 
+/** 时间戳备份，改任何既有文件前都留一份。 */
+function backup(file, tag) {
+  if (!existsSync(file)) return
+  const stamp = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14)
+  copyFileSync(file, `${file}.bak-${tag}-${stamp}`)
+}
+
+/** 原子写 JSON，UTF-8 无 BOM（PowerShell 写的 BOM 会让 DSH 解析失败）。 */
+function writeJson(file, data) {
+  mkdirSync(dirname(file), { recursive: true })
+  const tmp = `${file}.tmp`
+  writeFileSync(tmp, JSON.stringify(data, null, 2) + '\n', 'utf8')
+  renameSync(tmp, file)
+}
+
+function readJson(file, fallback) {
+  try { return JSON.parse(readFileSync(file, 'utf8')) } catch { return fallback }
+}
+
+/** 两个路径是否指向同一处（软链无关）。 */
+function samePath(a, b) {
+  if (!a || !b) return false
+  try { return realpathSync(a) === realpathSync(b) } catch { return resolve(a) === resolve(b) }
+}
+
 /**
  * usage-analytics 的"构建"就是一次拷贝。发货包里没有 src/（只带 lib/），
  * 那种情况直接用现成的产物。
@@ -64,110 +106,166 @@ function ensureUsageAnalyticsBuilt() {
   return true
 }
 
-/** 发货产物必须在——lib/ 已随仓库入库，clone 下来就该有。 */
+/** 发货产物必须在。 */
 function checkBuilt() {
   for (const p of PACKAGES) {
     const entry = join(p.dir, 'lib', 'index.js')
-    if (!existsSync(entry)) {
-      die(`构建产物缺失：${entry}\n  发货包本该带着 lib/。包解压全了吗？`)
+    if (!existsSync(entry)) die(`构建产物缺失：${entry}\n  包解压全了吗？`)
+  }
+}
+
+// ─────────────────────────── profile 装配 ───────────────────────────
+
+function profileDir(home) {
+  const name = process.env.DSH_PROFILE || 'web'
+  const dir = join(home, 'profiles', name)
+  if (!existsSync(join(dir, 'package.json'))) {
+    die(`找不到 profile：${dir}\n  换个名字用 DSH_PROFILE=<名> 指定，现有的看 ${join(home, 'profiles')}`)
+  }
+  return dir
+}
+
+/** node_modules 里做符号链接——link: 依赖的实际形态就是这个，不需要 pnpm。 */
+function linkPackage(profile, name, target) {
+  const parts = name.startsWith('@') ? name.split('/') : [name]
+  const link = join(profile, 'node_modules', ...parts)
+  if (existsSync(link) || isDangling(link)) {
+    if (isLinkTo(link, target)) return false
+    rmSync(link, { recursive: true, force: true })
+  }
+  mkdirSync(dirname(link), { recursive: true })
+  // 相对链接更耐搬家，但跨盘时退回绝对路径（Windows 常见）。
+  let to = target
+  try {
+    const rel = relative(dirname(link), target)
+    if (rel && !rel.startsWith(`..${sep}..${sep}..${sep}..${sep}..${sep}..`)) to = rel
+  } catch { /* 用绝对 */ }
+  symlinkSync(to, link, process.platform === 'win32' ? 'junction' : 'dir')
+  return true
+}
+
+function isDangling(p) {
+  try { lstatSync(p); return true } catch { return false }
+}
+
+function isLinkTo(link, target) {
+  try {
+    if (!lstatSync(link).isSymbolicLink()) return false
+    return samePath(resolve(dirname(link), readlinkSync(link)), target)
+  } catch { return false }
+}
+
+function unlinkPackage(profile, name) {
+  const parts = name.startsWith('@') ? name.split('/') : [name]
+  const link = join(profile, 'node_modules', ...parts)
+  if (!existsSync(link) && !isDangling(link)) return false
+  if (!isDangling(link) || lstatSync(link).isSymbolicLink()) { rmSync(link, { recursive: true, force: true }); return true }
+  return false
+}
+
+function installProfile(home) {
+  const profile = profileDir(home)
+  const pkgFile = join(profile, 'package.json')
+  const pkg = readJson(pkgFile, null)
+  if (!pkg) die(`profile 的 package.json 读不了：${pkgFile}`)
+
+  pkg.dsh ??= {}
+  pkg.dsh.profile ??= {}
+  const bundles = (pkg.dsh.profile.bundles ??= [])
+  const deps = (pkg.dependencies ??= {})
+
+  let changed = false
+  for (const p of PACKAGES) {
+    if (UNINSTALL) {
+      const i = bundles.indexOf(p.name)
+      if (i >= 0) { bundles.splice(i, 1); changed = true }
+      if (p.name in deps) { delete deps[p.name]; changed = true }
+      if (unlinkPackage(profile, p.name)) { changed = true; say(`  − 解链 ${p.name}`) }
+    } else {
+      if (!bundles.includes(p.name)) { bundles.push(p.name); changed = true }
+      const want = `link:${p.dir}`
+      if (deps[p.name] !== want) { deps[p.name] = want; changed = true }
+      if (linkPackage(profile, p.name, p.dir)) { changed = true; say(`  + 建链 ${p.name}`) }
     }
   }
+
+  if (changed) {
+    backup(pkgFile, UNINSTALL ? 'uninstall' : 'install')
+    writeJson(pkgFile, pkg)
+    say(`✓ 已写 ${pkgFile}`)
+  } else {
+    say('· profile 里已经是这个状态，没改动')
+  }
+  return profile
 }
 
-/**
- * 该包是否已经由 profile 装配（bundles 或 dependencies 里有）。
- * 有的话就别再往 registry 里塞——super-injector 的 hasActiveEntry 防重依赖
- * 装配先后顺序，profile 若晚于注入器起来就会双载。profile 能管的交给 profile。
- */
+// ────────────────────── super-injector 运行时注入 ──────────────────────
+
+/** 该包是否已由 profile 装配——是的话就别再往 registry 里塞，防双载。 */
 function inProfile(home, name) {
-  try {
-    const pkg = JSON.parse(readFileSync(join(home, 'profiles', 'web', 'package.json'), 'utf8'))
-    const bundles = pkg?.dsh?.profile?.bundles ?? []
-    return bundles.includes(name) || Object.prototype.hasOwnProperty.call(pkg?.dependencies ?? {}, name)
-  } catch {
-    return false
+  const pkg = readJson(join(home, 'profiles', process.env.DSH_PROFILE || 'web', 'package.json'), null)
+  if (!pkg) return false
+  const bundles = pkg?.dsh?.profile?.bundles ?? []
+  return bundles.includes(name) || Object.prototype.hasOwnProperty.call(pkg?.dependencies ?? {}, name)
+}
+
+function installInjector(home) {
+  const file = join(home, 'super-injector', 'registry.json')
+  const raw = readJson(file, [])
+  let list = Array.isArray(raw) ? raw : []
+  const before = JSON.stringify(list)
+  const skipped = []
+
+  if (UNINSTALL) {
+    const names = new Set(PACKAGES.map((p) => p.name))
+    list = list.filter((e) => !names.has(e?.name))
+  } else {
+    const at = new Date().toISOString()
+    for (const p of PACKAGES) {
+      if (inProfile(home, p.name)) { skipped.push(p.name); continue }
+      const i = list.findIndex((e) => e?.name === p.name)
+      // 已有登记若解析到同一个包（比如原本走软链绕开路径里的空格），保留原 dir。
+      const keep = i >= 0 && samePath(list[i]?.dir, p.dir) ? list[i].dir : p.dir
+      const entry = { dir: keep, name: p.name, at }
+      if (i >= 0) list[i] = { ...list[i], ...entry }
+      else list.push(entry)
+    }
+  }
+
+  if (JSON.stringify(list) === before) {
+    say(UNINSTALL ? '· 注册表里本来就没有，无事可做' : '· 登记已是最新，没改动')
+  } else {
+    backup(file, UNINSTALL ? 'uninstall' : 'install')
+    writeJson(file, list)
+    say(`✓ 已写 ${file}`)
+  }
+  for (const p of PACKAGES) {
+    if (skipped.includes(p.name)) { say(`  = ${p.name}\n      已由 profile 装配，跳过登记`); continue }
+    const dir = list.find((e) => e?.name === p.name)?.dir ?? p.dir
+    say(`  ${UNINSTALL ? '−' : '+'} ${p.name}\n      ${dir}`)
   }
 }
 
-/** 两个路径是否指向同一处（软链无关）。 */
-function samePath(a, b) {
-  if (!a || !b) return false
-  try {
-    return realpathSync(a) === realpathSync(b)
-  } catch {
-    return resolve(a) === resolve(b)
-  }
-}
-
-function readRegistry(file) {
-  try {
-    const list = JSON.parse(readFileSync(file, 'utf8'))
-    return Array.isArray(list) ? list : []
-  } catch {
-    return []
-  }
-}
-
-/** 原子写 + 备份，跟 super-injector 自己的写法保持一致。 */
-function writeRegistry(file, list) {
-  mkdirSync(dirname(file), { recursive: true })
-  if (existsSync(file)) {
-    const stamp = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14)
-    copyFileSync(file, `${file}.bak-install-${stamp}`)
-  }
-  const tmp = `${file}.tmp`
-  writeFileSync(tmp, JSON.stringify(list, null, 2), 'utf8')
-  renameSync(tmp, file)
-}
+// ─────────────────────────────── 主流程 ───────────────────────────────
 
 const home = dshHome()
-const registryFile = join(home, 'super-injector', 'registry.json')
-if (!existsSync(join(home, 'plugins', 'dsh-super-injector'))) {
-  say(`⚠ 没在 ${join(home, 'plugins', 'dsh-super-injector')} 看到 super-injector。`)
-  say('  没有它这两个插件装不进去——先把 super-injector 装上。')
-}
-
-let list = readRegistry(registryFile)
-const before = JSON.stringify(list)
-const skipped = []
-
-if (UNINSTALL) {
-  const names = new Set(PACKAGES.map((p) => p.name))
-  list = list.filter((e) => !names.has(e?.name))
-} else {
+if (!UNINSTALL) {
   if (ensureUsageAnalyticsBuilt()) say('· usage-analytics/lib/index.js 已生成')
   checkBuilt()
-  const at = new Date().toISOString()
-  for (const p of PACKAGES) {
-    if (inProfile(home, p.name)) {
-      skipped.push(p.name)
-      continue
-    }
-    const i = list.findIndex((e) => e?.name === p.name)
-    // 已有登记若解析到同一个包（比如原本走软链，绕开路径里的空格），保留原 dir——
-    // 那条路径是能用的，别拿真实路径去盖。
-    const keep = i >= 0 && samePath(list[i]?.dir, p.dir) ? list[i].dir : p.dir
-    const entry = { dir: keep, name: p.name, at }
-    if (i >= 0) list[i] = { ...list[i], ...entry }
-    else list.push(entry)
-  }
 }
 
-if (JSON.stringify(list) === before) {
-  say(UNINSTALL ? '· 注册表里本来就没有这两个包，无事可做' : '· 登记已是最新，没改动')
-} else {
-  writeRegistry(registryFile, list)
-  say(`✓ 已写 ${registryFile}`)
-}
+const hasInjector = existsSync(join(home, 'plugins', 'dsh-super-injector'))
+  || inProfile(home, '@dsh-external/dsh-super-injector')
+// 已经登记在 registry 里的话，卸载/重装都得走同一条路，否则摘不干净。
+const inRegistry = (readJson(join(home, 'super-injector', 'registry.json'), []) || [])
+  .some((e) => PACKAGES.some((p) => p.name === e?.name))
 
-for (const p of PACKAGES) {
-  if (skipped.includes(p.name)) {
-    say(`  = ${p.name}\n      已由 profile 装配，跳过登记`)
-    continue
-  }
-  const dir = list.find((e) => e?.name === p.name)?.dir ?? p.dir
-  say(`  ${UNINSTALL ? '−' : '+'} ${p.name}\n      ${dir}`)
-}
+const mode = FORCE || (inRegistry ? 'injector' : hasInjector && UNINSTALL ? 'injector' : 'profile')
+say(`挂载方式：${mode === 'profile' ? 'profile bundle 静态装配' : 'super-injector 运行时注入'}`)
+say('')
+
+if (mode === 'profile') installProfile(home)
+else installInjector(home)
 
 say('')
 if (UNINSTALL) {
