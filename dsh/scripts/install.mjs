@@ -49,12 +49,15 @@ function dshHome() {
   return home
 }
 
-/** usage-analytics 的"构建"就是一次拷贝，缺了就补上。 */
+/**
+ * usage-analytics 的"构建"就是一次拷贝。发货包里没有 src/（只带 lib/），
+ * 那种情况直接用现成的产物。
+ */
 function ensureUsageAnalyticsBuilt() {
   const pkg = join(ROOT, 'usage-analytics')
   const src = join(pkg, 'src', 'index.js')
   const out = join(pkg, 'lib', 'index.js')
-  if (!existsSync(src)) die(`usage-analytics 源码缺失：${src}`)
+  if (!existsSync(src)) return false
   if (existsSync(out) && readFileSync(out, 'utf8') === readFileSync(src, 'utf8')) return false
   mkdirSync(join(pkg, 'lib'), { recursive: true })
   copyFileSync(src, out)
@@ -66,7 +69,7 @@ function checkBuilt() {
   for (const p of PACKAGES) {
     const entry = join(p.dir, 'lib', 'index.js')
     if (!existsSync(entry)) {
-      die(`构建产物缺失：${entry}\n  仓库里本该带着 lib/。若是你自己删过，macOS/Linux 跑 bash scripts/build.sh 重建。`)
+      die(`构建产物缺失：${entry}\n  发货包本该带着 lib/。包解压全了吗？`)
     }
   }
 }
