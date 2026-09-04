@@ -16,9 +16,10 @@ import { extractSessionEventText } from '@deepseek-ai/dsh-session-query'
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
 import { dirname, join } from 'node:path'
-import { homedir } from 'node:os'
+import { homedir, hostname } from 'node:os'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import z from 'schemastery'
+import { enroll, ensureDeviceCode, loadHub, projectPayload, pushProjects, pushUsage, saveHub, type HubState } from './hub-sync.js'
 
 // ═══ 数据模型 ═══
 
@@ -88,6 +89,7 @@ type JsonLike = string | number | boolean | null | JsonLike[] | { [key: string]:
 
 const STATUSES: ProjectStatus[] = ['idea', 'active', 'paused', 'done']
 const API_PREFIX = '/dsh-project-hub/api'
+const HUB_SYNC_CHECK_MS = 5 * 60 * 1000 // 每 5 分钟看一次是否到点
 const ARCHIVE_CHECK_MS = 30 * 60 * 1000 // 每 30 分钟检查一次是否到点
 
 type AppContext = Context & {
@@ -116,6 +118,8 @@ export interface Config {
   gitLookbackDays: number
   /** 工作区下自动探测仓库的扫描深度（1=只看工作区本身与直接子目录）。 */
   gitScanDepth: number
+  /** 向自建中枢推送用量与项目的间隔（分钟）。未入网时不生效。 */
+  hubSyncIntervalMin: number
 }
 
 export const Config = z.object({
@@ -124,6 +128,7 @@ export const Config = z.object({
   gitSync: z.boolean().default(true),
   gitLookbackDays: z.number().min(1).default(30),
   gitScanDepth: z.number().min(1).max(3).default(2),
+  hubSyncIntervalMin: z.number().min(1).default(15),
 })
 
 // ═══ 存储 ═══
@@ -626,6 +631,87 @@ export function apply(ctx: AppContext, config: Config): void {
     }, ARCHIVE_CHECK_MS)
   }
 
+  // ─── 中枢同步（自建服务端）───
+  // 不起后台进程：dsh 本身就是常驻服务，这里只是挂个定时器。
+
+  const hubFile = join(dshHome, 'project-hub', 'hub.json')
+  const usageEventsFile = join(dshHome, 'usage-analytics', 'events.jsonl')
+  let hub: HubState = loadHub(hubFile)
+  let hubBusy = false
+  let lastHubRunAt = 0
+
+  const hubPublic = () => ({
+    configured: Boolean(hub.baseUrl && hub.token),
+    baseUrl: hub.baseUrl,
+    deviceCode: hub.deviceCode,
+    hostname: hub.hostname,
+    pushLocalPath: hub.pushLocalPath,
+    usageOffset: hub.usageOffset,
+    lastUsageAt: hub.lastUsageAt,
+    lastProjectAt: hub.lastProjectAt,
+    lastError: hub.lastError,
+    intervalMin: config.hubSyncIntervalMin,
+  })
+
+  /** 把本机项目摊成服务端要的形状：有远端的交出 RepoRef，没远端的交出路径键。 */
+  function hubProjectPayloads(): any[] {
+    const wsList = ctx.workspaceRegistry.list()
+    const out: any[] = []
+    for (const p of store.projects) {
+      // 身份只认「显式绑定的仓库」；没绑时，只有工作区下恰好一个仓库才敢当身份用。
+      // 宽泛工作区（如 ~/Downloads）会探出几十个仓库，那是给本地看提交用的，
+      // 拿来做跨设备身份会把互不相干的项目并成一个。
+      const discovered = reposOf(p)
+      const identityRepoPaths = (p.repos && p.repos.length > 0)
+        ? p.repos.filter((r) => isRepo(r))
+        : (discovered.length === 1 ? discovered : [])
+      const fallbackPath = p.workspaces.map((id) => wsList.find((w) => w.id === id)?.path).find(Boolean) ?? ''
+      const payload = projectPayload({
+        localId: p.id,
+        name: p.name,
+        description: p.description,
+        status: p.status,
+        progress: p.progress,
+        identityRepoPaths,
+        fallbackPath,
+        log: p.log,
+      }, hub, git)
+      if (payload) out.push(payload)
+    }
+    return out
+  }
+
+  async function runHubSync(force = false): Promise<any> {
+    if (!hub.baseUrl || !hub.token) return { skipped: '未入网' }
+    if (hubBusy) return { skipped: '上一轮还在跑' }
+    const intervalMs = config.hubSyncIntervalMin * 60 * 1000
+    if (!force && Date.now() - lastHubRunAt < intervalMs) return { skipped: '未到点' }
+    hubBusy = true
+    try {
+      const usage = await pushUsage(hub, usageEventsFile)
+      const projects = await pushProjects(hub, hubProjectPayloads())
+      hub.lastError = null
+      lastHubRunAt = Date.now()
+      saveHub(hubFile, hub)
+      ctx.logger?.info?.('[' + name + '] 中枢同步：用量 ' + usage.sent + ' 条（新 ' + usage.accepted + ' / 重 ' + usage.duplicated + '）'
+        + (usage.more ? '，还有剩余下轮继续' : '') + '，项目 ' + JSON.stringify(projects?.data ?? projects))
+      return { usage, projects: projects?.data ?? projects }
+    } catch (e) {
+      hub.lastError = String((e as Error)?.message ?? e)
+      saveHub(hubFile, hub)
+      ctx.logger?.warn?.('[' + name + '] 中枢同步失败：' + hub.lastError)
+      throw e
+    } finally {
+      hubBusy = false
+    }
+  }
+
+  if (hub.baseUrl && hub.token) {
+    ctx.setInterval(() => {
+      void runHubSync(false).catch(() => { /* 已记在 lastError 里 */ })
+    }, HUB_SYNC_CHECK_MS)
+  }
+
   // ─── HTTP API（供 client 面板）───
 
   const send = (res: ServerResponse, code: number, body: unknown): void => {
@@ -652,6 +738,42 @@ export function apply(ctx: AppContext, config: Config): void {
         if (req.method === 'GET' && path === '/state') {
           return send(res, 200, { ok: true, projects: store.projects, unassigned: store.unassigned, meta: store.meta })
         }
+        // ── 中枢同步 ──
+        if (req.method === 'GET' && path === '/hub') {
+          return send(res, 200, { ok: true, hub: hubPublic() })
+        }
+        if (req.method === 'POST' && path === '/hub/enroll') {
+          const body = await readBody(req)
+          const next: HubState = { ...hub }
+          ensureDeviceCode(next)
+          await enroll(next, {
+            baseUrl: String(body.baseUrl ?? ''),
+            username: String(body.username ?? ''),
+            password: String(body.password ?? ''),
+            hostname: String(body.hostname ?? '') || hostname(),
+          })
+          // 换了服务端就得从头推，旧游标对新库没有意义
+          if (next.baseUrl !== hub.baseUrl) next.usageOffset = 0
+          hub = next
+          saveHub(hubFile, hub)
+          return send(res, 200, { ok: true, hub: hubPublic() })
+        }
+        if (req.method === 'POST' && path === '/hub/sync') {
+          return send(res, 200, { ok: true, result: await runHubSync(true) })
+        }
+        if (req.method === 'POST' && path === '/hub/settings') {
+          const body = await readBody(req)
+          if (body.pushLocalPath !== undefined) hub.pushLocalPath = Boolean(body.pushLocalPath)
+          saveHub(hubFile, hub)
+          return send(res, 200, { ok: true, hub: hubPublic() })
+        }
+        if (req.method === 'POST' && path === '/hub/disconnect') {
+          // 只清凭证，设备码留着——重新入网还是同一台机器，历史不断
+          hub = { ...hub, token: '', lastError: null }
+          saveHub(hubFile, hub)
+          return send(res, 200, { ok: true, hub: hubPublic() })
+        }
+
         if (req.method === 'GET' && path === '/workspaces') {
           // Workspace 实体的 path/title 是 getter，JSON 序列化拿不到，显式拍平
           const workspaces = ctx.workspaceRegistry.list().map((w) => ({ id: w.id, path: w.path, title: w.title }))

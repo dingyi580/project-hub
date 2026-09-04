@@ -178,6 +178,7 @@ var ProjectStore = class {
 			origin: input.origin === "device" ? "device" : "git",
 			machine: String(input.machine ?? "").trim(),
 			machines: String(input.machine ?? "").trim() ? [String(input.machine).trim()] : [],
+			localId: input.localId ? String(input.localId) : void 0,
 			localPath: input.localPath ? String(input.localPath) : void 0,
 			lastGitSyncAt: null,
 			createdAt: now,
@@ -254,10 +255,11 @@ var ProjectStore = class {
 			const parsed = parseRepoList(item.repos ?? []);
 			const repos = parsed.error ? [] : parsed.refs;
 			const localPath = item.localPath ? String(item.localPath) : "";
+			const localId = String(item?.localId ?? "").trim();
 			const keys = repos.map(serializeRepo);
-			let p = keys.length ? this.data.projects.find((x) => x.repos.some((r) => keys.includes(serializeRepo(r)))) : this.data.projects.find((x) => x.origin === "device" && x.machine === machine && x.localPath === localPath);
+			let p = keys.length ? this.data.projects.find((x) => x.repos.some((r) => keys.includes(serializeRepo(r)))) : this.data.projects.find((x) => x.origin === "device" && x.machine === machine && x.localId === localId);
 			if (!p) {
-				if (!keys.length && !localPath) continue;
+				if (!keys.length && !localId) continue;
 				p = this.create({
 					name,
 					description: item.description ?? "",
@@ -266,7 +268,8 @@ var ProjectStore = class {
 					repos: keys,
 					origin: keys.length ? "git" : "device",
 					machine: keys.length ? "" : machine,
-					localPath: keys.length ? void 0 : localPath
+					localId: keys.length ? void 0 : localId,
+					localPath: localPath || void 0
 				});
 				out.created += 1;
 			} else out.updated += 1;

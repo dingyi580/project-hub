@@ -58,9 +58,11 @@ export interface Project {
   /** 这个项目在哪些设备上出现过。同一个远端仓库多机克隆时会有多台。 */
   machines: string[]
   /**
-   * 无远端项目的身份组成部分（与 machine 一起唯一确定一个项目）。
-   * 客户端可以传目录全路径，也可以传哈希——服务端只当不透明键用，不解析。
+   * 无远端项目的身份：与 machine 一起唯一确定一个项目。用客户端自己的项目 id
+   * 而不是路径——同一个工作区下可以有好几个项目，按路径会把它们并成一个。
    */
+  localId?: string
+  /** 项目在该机上的落脚路径，仅供展示。客户端可传哈希，服务端不解析。 */
   localPath?: string
   /** 上次同步的截止时间；下次从这里（往前留 24h 重叠）继续拉。 */
   lastGitSyncAt?: string | null
@@ -199,6 +201,7 @@ export class ProjectStore {
       origin: input.origin === 'device' ? 'device' : 'git',
       machine: String(input.machine ?? '').trim(),
       machines: String(input.machine ?? '').trim() ? [String(input.machine).trim()] : [],
+      localId: input.localId ? String(input.localId) : undefined,
       localPath: input.localPath ? String(input.localPath) : undefined,
       lastGitSyncAt: null,
       createdAt: now,
@@ -283,14 +286,15 @@ export class ProjectStore {
       const parsed = parseRepoList(item.repos ?? [])
       const repos = parsed.error ? [] : parsed.refs
       const localPath = item.localPath ? String(item.localPath) : ''
+      const localId = String(item?.localId ?? '').trim()
       const keys = repos.map(serializeRepo)
 
       let p = keys.length
         ? this.data.projects.find((x) => x.repos.some((r) => keys.includes(serializeRepo(r))))
-        : this.data.projects.find((x) => x.origin === 'device' && x.machine === machine && x.localPath === localPath)
+        : this.data.projects.find((x) => x.origin === 'device' && x.machine === machine && x.localId === localId)
 
       if (!p) {
-        if (!keys.length && !localPath) continue // 无远端又无路径 = 没有身份，拒收
+        if (!keys.length && !localId) continue // 无远端又无 localId = 没有身份，拒收
         p = this.create({
           name,
           description: item.description ?? '',
@@ -299,7 +303,8 @@ export class ProjectStore {
           repos: keys,
           origin: keys.length ? 'git' : 'device',
           machine: keys.length ? '' : machine,
-          localPath: keys.length ? undefined : localPath,
+          localId: keys.length ? undefined : localId,
+          localPath: localPath || undefined,
         })
         out.created += 1
       } else {
