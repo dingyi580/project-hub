@@ -52,6 +52,10 @@ function writeJsonAtomic(file: string, value: unknown): void {
 interface Session {
   user: string
   exp: number
+  /** 设备会话：绑定的设备码。面板会话无此字段。 */
+  device?: string
+  /** 该会话自己的有效期（毫秒）。缺省用全局 ttl——面板会话就是这种。 */
+  ttl?: number
 }
 
 export class Auth {
@@ -122,9 +126,12 @@ export class Auth {
     for (const [token, v] of Object.entries(raw)) {
       // v2: {user, exp}；v1: 纯数字过期时间——当时只有 admin 一个账户
       if (v && typeof v === 'object' && typeof (v as any).user === 'string') {
-        const s = v as { user: string; exp: number }
+        const s = v as { user: string; exp: number; device?: string; ttl?: number }
         if (typeof s.exp === 'number' && s.exp > now && this.users.has(s.user)) {
-          this.sessions.set(token, { user: s.user, exp: s.exp })
+          const kept: Session = { user: s.user, exp: s.exp }
+          if (typeof s.device === 'string' && s.device) kept.device = s.device
+          if (typeof s.ttl === 'number' && s.ttl > 0) kept.ttl = s.ttl
+          this.sessions.set(token, kept)
         }
       } else if (typeof v === 'number' && v > now && this.username) {
         this.sessions.set(token, { user: this.username, exp: v })
@@ -197,15 +204,18 @@ export class Auth {
 
   // ─── 会话 ───
 
-  createSession(username: string): { token: string; maxAge: number } {
+  createSession(username: string, opts: { ttlMs?: number; device?: string } = {}): { token: string; maxAge: number } {
+    const ttl = opts.ttlMs && opts.ttlMs > 0 ? opts.ttlMs : this.ttlMs
     const token = randomBytes(32).toString('base64url')
-    this.sessions.set(token, { user: username, exp: Date.now() + this.ttlMs })
+    const session: Session = { user: username, exp: Date.now() + ttl }
+    if (opts.device) { session.device = opts.device; session.ttl = ttl }
+    this.sessions.set(token, session)
     this.persistSessions()
-    return { token, maxAge: Math.floor(this.ttlMs / 1000) }
+    return { token, maxAge: Math.floor(ttl / 1000) }
   }
 
   /** 校验会话；剩余不足半程时顺绪续期（滑动过期）。 */
-  checkSession(token: string | undefined): { username: string; role: Role } | null {
+  checkSession(token: string | undefined): { username: string; role: Role; device?: string } | null {
     if (!token) return null
     const s = this.sessions.get(token)
     if (!s) return null
@@ -215,13 +225,24 @@ export class Auth {
       this.persistSessions()
       return null
     }
-    if (s.exp - now < this.ttlMs / 2) {
-      s.exp = now + this.ttlMs
+    const ttl = s.ttl && s.ttl > 0 ? s.ttl : this.ttlMs
+    if (s.exp - now < ttl / 2) {
+      s.exp = now + ttl
       this.persistSessions()
     }
     const u = this.users.get(s.user)
     if (!u) return null // 账户已删，会话作废
-    return { username: u.username, role: u.role }
+    return s.device ? { username: u.username, role: u.role, device: s.device } : { username: u.username, role: u.role }
+  }
+
+  /** 吊销某个设备码名下的全部会话，返回被清掉的条数。 */
+  dropSessionsForDevice(device: string): number {
+    let removed = 0
+    for (const [token, s] of [...this.sessions]) {
+      if (s.device === device) { this.sessions.delete(token); removed += 1 }
+    }
+    if (removed) this.persistSessions()
+    return removed
   }
 
   dropSession(token: string | undefined): void {

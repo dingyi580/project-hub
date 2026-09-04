@@ -26,8 +26,6 @@ export interface Config {
   autoImportGithub: boolean
   githubToken: string
   githubApi: string
-  /** 用量上报机器令牌，格式「机器名:令牌」逗号分隔；空 = 上报通道关闭。 */
-  usageIngestTokens: string
 }
 
 function int(v: string | undefined, dflt: number, min: number, max: number): number {
@@ -55,6 +53,5 @@ export function loadConfig(env = process.env): Config {
     autoImportGithub: env.AUTO_IMPORT_GITHUB === 'true',
     githubToken: (env.GITHUB_TOKEN || '').trim(),
     githubApi: (env.GITHUB_API || 'https://api.github.com').replace(/\/+$/, ''),
-    usageIngestTokens: (env.USAGE_INGEST_TOKENS || '').trim(),
   }
 }

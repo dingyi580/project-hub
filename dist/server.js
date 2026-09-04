@@ -26,8 +26,7 @@ function loadConfig(env = process.env) {
 		autoImportGitee: env.AUTO_IMPORT_GITEE === "true",
 		autoImportGithub: env.AUTO_IMPORT_GITHUB === "true",
 		githubToken: (env.GITHUB_TOKEN || "").trim(),
-		githubApi: (env.GITHUB_API || "https://api.github.com").replace(/\/+$/, ""),
-		usageIngestTokens: (env.USAGE_INGEST_TOKENS || "").trim()
+		githubApi: (env.GITHUB_API || "https://api.github.com").replace(/\/+$/, "")
 	};
 }
 //#endregion
@@ -303,10 +302,15 @@ var Auth = class {
 		const now = Date.now();
 		for (const [token, v] of Object.entries(raw)) if (v && typeof v === "object" && typeof v.user === "string") {
 			const s = v;
-			if (typeof s.exp === "number" && s.exp > now && this.users.has(s.user)) this.sessions.set(token, {
-				user: s.user,
-				exp: s.exp
-			});
+			if (typeof s.exp === "number" && s.exp > now && this.users.has(s.user)) {
+				const kept = {
+					user: s.user,
+					exp: s.exp
+				};
+				if (typeof s.device === "string" && s.device) kept.device = s.device;
+				if (typeof s.ttl === "number" && s.ttl > 0) kept.ttl = s.ttl;
+				this.sessions.set(token, kept);
+			}
 		} else if (typeof v === "number" && v > now && this.username) this.sessions.set(token, {
 			user: this.username,
 			exp: v
@@ -369,16 +373,22 @@ var Auth = class {
 			updatedAt: u.updatedAt
 		}));
 	}
-	createSession(username) {
+	createSession(username, opts = {}) {
+		const ttl = opts.ttlMs && opts.ttlMs > 0 ? opts.ttlMs : this.ttlMs;
 		const token = randomBytes(32).toString("base64url");
-		this.sessions.set(token, {
+		const session = {
 			user: username,
-			exp: Date.now() + this.ttlMs
-		});
+			exp: Date.now() + ttl
+		};
+		if (opts.device) {
+			session.device = opts.device;
+			session.ttl = ttl;
+		}
+		this.sessions.set(token, session);
 		this.persistSessions();
 		return {
 			token,
-			maxAge: Math.floor(this.ttlMs / 1e3)
+			maxAge: Math.floor(ttl / 1e3)
 		};
 	}
 	/** 校验会话；剩余不足半程时顺绪续期（滑动过期）。 */
@@ -392,16 +402,31 @@ var Auth = class {
 			this.persistSessions();
 			return null;
 		}
-		if (s.exp - now < this.ttlMs / 2) {
-			s.exp = now + this.ttlMs;
+		const ttl = s.ttl && s.ttl > 0 ? s.ttl : this.ttlMs;
+		if (s.exp - now < ttl / 2) {
+			s.exp = now + ttl;
 			this.persistSessions();
 		}
 		const u = this.users.get(s.user);
 		if (!u) return null;
-		return {
+		return s.device ? {
+			username: u.username,
+			role: u.role,
+			device: s.device
+		} : {
 			username: u.username,
 			role: u.role
 		};
+	}
+	/** 吊销某个设备码名下的全部会话，返回被清掉的条数。 */
+	dropSessionsForDevice(device) {
+		let removed = 0;
+		for (const [token, s] of [...this.sessions]) if (s.device === device) {
+			this.sessions.delete(token);
+			removed += 1;
+		}
+		if (removed) this.persistSessions();
+		return removed;
 	}
 	dropSession(token) {
 		if (!token) return;
@@ -892,7 +917,9 @@ const DAY = 864e5;
 const DEFAULT_SETTINGS = {
 	timezone: "Asia/Shanghai",
 	currency: "USD",
-	retentionDays: 0
+	retentionDays: 0,
+	/** 关掉后，未建档的设备码一律拒绝注册。加机器时再打开。 */
+	allowNewDevices: true
 };
 function now() {
 	return (/* @__PURE__ */ new Date()).toISOString();
@@ -1207,6 +1234,12 @@ function createUsageHub(dataDir) {
 	};
 	let pricing = Array.isArray(catalog.pricing) ? catalog.pricing : [];
 	const machines = catalog.machines || {};
+	for (const m of Object.values(machines)) {
+		m.owner ??= "";
+		m.hostname ??= "";
+		m.platform ??= "";
+		m.revokedAt ??= null;
+	}
 	const events = loadEvents(eventsFile);
 	const saveCatalog = () => saveJson(stateFile, {
 		version: VERSION,
@@ -1406,14 +1439,59 @@ function createUsageHub(dataDir) {
 		return "﻿" + lines.join("\n") + "\n";
 	}
 	const touchMachine = (id) => {
-		if (!machines[id]) machines[id] = {
-			id,
-			title: id,
-			firstSeenAt: now(),
-			lastSeenAt: null
-		};
+		if (!machines[id]) return;
 		machines[id].lastSeenAt = now();
 	};
+	/** 设备建档 / 刷新。设备码由客户端生成，服务器不猜、不合并、不复用。 */
+	function registerDevice(code, meta) {
+		const id = text(code).trim();
+		if (!/^[A-Za-z0-9_-]{8,64}$/.test(id)) return {
+			ok: false,
+			error: "设备码格式不合法（8-64 位字母数字/下划线/连字符）"
+		};
+		const hostname = text(meta.hostname).trim().slice(0, 64);
+		const platform = text(meta.platform).trim().slice(0, 32);
+		const existing = machines[id];
+		if (existing) {
+			if (existing.revokedAt) return {
+				ok: false,
+				error: "该设备已被吊销，请在面板中恢复或换用新设备码"
+			};
+			if (existing.owner && existing.owner !== meta.owner) return {
+				ok: false,
+				error: "该设备码已归属其他账户"
+			};
+			if (hostname) existing.hostname = hostname;
+			if (platform) existing.platform = platform;
+			if (!existing.owner) existing.owner = meta.owner;
+			existing.lastSeenAt = now();
+			saveCatalog();
+			return {
+				ok: true,
+				machine: existing
+			};
+		}
+		if (settings.allowNewDevices === false) return {
+			ok: false,
+			error: "服务端已关闭新设备注册"
+		};
+		const machine = {
+			id,
+			title: hostname || id.slice(0, 12),
+			owner: meta.owner,
+			hostname,
+			platform,
+			firstSeenAt: now(),
+			lastSeenAt: now(),
+			revokedAt: null
+		};
+		machines[id] = machine;
+		saveCatalog();
+		return {
+			ok: true,
+			machine
+		};
+	}
 	function addEvent(event) {
 		const previous = events.get(event.id);
 		events.set(event.id, event);
@@ -1466,11 +1544,32 @@ function createUsageHub(dataDir) {
 	async function handle(req, res, opts) {
 		const url = new URL(req.url || "/", "http://localhost");
 		const path = url.pathname.slice(16) || "/";
+		const principal = opts.principal;
+		const isAdmin = principal?.role === "admin" && !principal.device;
 		try {
+			if (req.method === "GET" && path === "/health") {
+				if (!principal) return json(res, 200, response({ status: "ok" }));
+				return json(res, 200, response({
+					status: "ok",
+					collecting: false,
+					hub: true,
+					events: events.size,
+					machines: Object.keys(machines).length,
+					pricing: pricing.length,
+					storage: { directory: root }
+				}));
+			}
+			if (!principal) return json(res, 401, errorResponse("需要登录", "UNAUTHORIZED"));
+			if (principal.device) {
+				const self = machines[principal.device];
+				if (!self) return json(res, 403, errorResponse("设备未建档", "FORBIDDEN"));
+				if (self.revokedAt) return json(res, 403, errorResponse("该设备已被吊销", "FORBIDDEN"));
+			}
 			if (req.method === "POST" && path === "/ingest") {
-				const token = text(req.headers["x-ingest-token"]).trim();
-				const machine = opts.machineOfToken?.(token) ?? null;
-				if (!machine) return json(res, 401, errorResponse("上报令牌无效", "UNAUTHORIZED"));
+				const machine = principal.device || "";
+				if (!machine) return json(res, 403, errorResponse("上报需要设备会话，请用设备码登录", "FORBIDDEN"));
+				if (!machines[machine]) return json(res, 403, errorResponse("设备未建档", "FORBIDDEN"));
+				if (machines[machine].revokedAt) return json(res, 403, errorResponse("该设备已被吊销", "FORBIDDEN"));
 				const body = await readBody(req);
 				const list = Array.isArray(body) ? body : Array.isArray(body?.events) ? body.events : [];
 				if (!list.length) return json(res, 400, errorResponse("events 为空或不是数组"));
@@ -1503,7 +1602,7 @@ function createUsageHub(dataDir) {
 				}));
 			}
 			if (req.method === "DELETE" && path === "/ingest") {
-				if (!opts.isAdmin) return json(res, 403, errorResponse("仅管理员可撤回", "FORBIDDEN"));
+				if (!isAdmin) return json(res, 403, errorResponse("仅管理员可撤回", "FORBIDDEN"));
 				const body = await readBody(req);
 				const ids = Array.isArray(body.ids) ? new Set(body.ids.map((x) => text(x))) : null;
 				const source = text(body.source).trim();
@@ -1518,18 +1617,9 @@ function createUsageHub(dataDir) {
 					total: events.size
 				}));
 			}
-			if (req.method === "GET" && path === "/health") return json(res, 200, response({
-				status: "ok",
-				collecting: false,
-				hub: true,
-				events: events.size,
-				machines: Object.keys(machines).length,
-				pricing: pricing.length,
-				storage: { directory: root }
-			}));
 			if (req.method === "GET" && path === "/settings") return json(res, 200, response(settings));
 			if (req.method === "PUT" && path === "/settings") {
-				if (!opts.isAdmin) return json(res, 403, errorResponse("仅管理员可改设置", "FORBIDDEN"));
+				if (!isAdmin) return json(res, 403, errorResponse("仅管理员可改设置", "FORBIDDEN"));
 				Object.assign(settings, await readBody(req));
 				saveCatalog();
 				return json(res, 200, response(settings));
@@ -1549,7 +1639,7 @@ function createUsageHub(dataDir) {
 			}))));
 			if (req.method === "GET" && path === "/pricing") return json(res, 200, response(pricing));
 			if (req.method === "POST" && path === "/pricing") {
-				if (!opts.isAdmin) return json(res, 403, errorResponse("仅管理员可改定价", "FORBIDDEN"));
+				if (!isAdmin) return json(res, 403, errorResponse("仅管理员可改定价", "FORBIDDEN"));
 				const p = normalizePrice(await readBody(req), null, settings.currency);
 				if (!p.vendor) return json(res, 400, errorResponse("供应商不能为空"));
 				if (p.effectiveFrom && p.effectiveTo && p.effectiveFrom > p.effectiveTo) return json(res, 400, errorResponse("生效起始日期不能晚于截止日期"));
@@ -1558,7 +1648,7 @@ function createUsageHub(dataDir) {
 				return json(res, 200, response(p));
 			}
 			if (req.method === "PUT" && path === "/pricing") {
-				if (!opts.isAdmin) return json(res, 403, errorResponse("仅管理员可改定价", "FORBIDDEN"));
+				if (!isAdmin) return json(res, 403, errorResponse("仅管理员可改定价", "FORBIDDEN"));
 				const body = await readBody(req);
 				const id = text(body.id).trim();
 				const existing = pricing.find((x) => x.id === id);
@@ -1571,7 +1661,7 @@ function createUsageHub(dataDir) {
 				return json(res, 200, response(p));
 			}
 			if (req.method === "DELETE" && path === "/pricing") {
-				if (!opts.isAdmin) return json(res, 403, errorResponse("仅管理员可改定价", "FORBIDDEN"));
+				if (!isAdmin) return json(res, 403, errorResponse("仅管理员可改定价", "FORBIDDEN"));
 				const body = await readBody(req);
 				pricing = pricing.filter((p) => p.id !== text(body.id));
 				saveCatalog();
@@ -1684,6 +1774,47 @@ function createUsageHub(dataDir) {
 				res.end(body);
 				return;
 			}
+			if (req.method === "GET" && path === "/devices") {
+				const all = Object.values(machines);
+				const list = principal.device ? all.filter((m) => m.id === principal.device) : all;
+				const countOf = (id) => {
+					let n = 0;
+					for (const e of events.values()) if (e.machine === id) n += 1;
+					return n;
+				};
+				return json(res, 200, response({
+					allowNewDevices: settings.allowNewDevices !== false,
+					devices: list.map((m) => ({
+						...m,
+						events: countOf(m.id)
+					})).sort((a, b) => String(b.lastSeenAt || "").localeCompare(String(a.lastSeenAt || "")))
+				}));
+			}
+			if (req.method === "PATCH" && path === "/devices") {
+				if (!isAdmin) return json(res, 403, errorResponse("仅管理员可改设备", "FORBIDDEN"));
+				const body = await readBody(req);
+				const m = machines[text(body.code).trim()];
+				if (!m) return json(res, 404, errorResponse("设备不存在", "NOT_FOUND"));
+				const title = text(body.title).trim().slice(0, 64);
+				if (title) m.title = title;
+				if (body.revoked === false) m.revokedAt = null;
+				saveCatalog();
+				return json(res, 200, response(m));
+			}
+			if (req.method === "DELETE" && path === "/devices") {
+				if (!isAdmin) return json(res, 403, errorResponse("仅管理员可吊销设备", "FORBIDDEN"));
+				const code = text((await readBody(req)).code).trim();
+				const m = machines[code];
+				if (!m) return json(res, 404, errorResponse("设备不存在", "NOT_FOUND"));
+				m.revokedAt = now();
+				saveCatalog();
+				const dropped = opts.revokeSessions?.(code) ?? 0;
+				return json(res, 200, response({
+					code,
+					revokedAt: m.revokedAt,
+					sessionsDropped: dropped
+				}));
+			}
 			return json(res, 404, errorResponse("not found", "NOT_FOUND"));
 		} catch (error) {
 			return json(res, 400, errorResponse(String(error?.message || error)));
@@ -1692,6 +1823,7 @@ function createUsageHub(dataDir) {
 	saveCatalog();
 	return {
 		handle,
+		registerDevice,
 		machineList: () => Object.values(machines).map((m) => ({
 			id: m.id,
 			title: m.title,
@@ -1722,12 +1854,11 @@ const providers = {
 };
 const syncer = createSyncer(cfg, providers);
 const usageHub = createUsageHub(cfg.dataDir);
-const ingestTokens = /* @__PURE__ */ new Map();
-for (const pair of cfg.usageIngestTokens.split(",").map((s) => s.trim()).filter(Boolean)) {
-	const idx = pair.indexOf(":");
-	if (idx > 0) ingestTokens.set(pair.slice(idx + 1), pair.slice(0, idx));
+const DEVICE_SESSION_TTL = 31536e6;
+function bearerToken(req) {
+	const raw = String(req.headers.authorization ?? "");
+	return raw.toLowerCase().startsWith("bearer ") ? raw.slice(7).trim() || void 0 : void 0;
 }
-const machineOfToken = (token) => ingestTokens.get(token) ?? null;
 function send(res, code, body, extraHeaders = {}) {
 	const payload = JSON.stringify(body);
 	res.writeHead(code, {
@@ -2293,10 +2424,44 @@ const server = createServer((req, res) => {
 			if (serveStatic(req, res)) return;
 			const urlPath = (req.url ?? "/").split("?")[0];
 			if (urlPath.startsWith("/usage-analytics")) {
-				const session = auth.checkSession(readCookie(req, COOKIE_NAME));
+				if (req.method === "POST" && urlPath === "/usage-analytics/enroll") {
+					const key = clientKey(req);
+					const locked = auth.lockRemaining(key);
+					if (locked > 0) return send(res, 429, {
+						ok: false,
+						error: `尝试过于频繁，请 ${Math.ceil(locked / 6e4)} 分钟后再试`
+					}, { "retry-after": String(Math.ceil(locked / 1e3)) });
+					const body = await readBody(req);
+					const u = auth.verify(String(body.username ?? ""), String(body.password ?? ""));
+					auth.recordLoginResult(key, Boolean(u));
+					if (!u) return fail(res, 401, "用户名或密码不正确");
+					const reg = usageHub.registerDevice(String(body.deviceCode ?? ""), {
+						owner: u.username,
+						hostname: String(body.hostname ?? ""),
+						platform: String(body.platform ?? "")
+					});
+					if (!reg.ok) return fail(res, 403, reg.error);
+					const { token, maxAge } = auth.createSession(u.username, {
+						ttlMs: DEVICE_SESSION_TTL,
+						device: reg.machine.id
+					});
+					return ok(res, {
+						token,
+						expiresIn: maxAge,
+						machine: {
+							id: reg.machine.id,
+							title: reg.machine.title
+						}
+					});
+				}
+				const session = auth.checkSession(bearerToken(req) ?? readCookie(req, COOKIE_NAME));
 				return await usageHub.handle(req, res, {
-					isAdmin: Boolean(session && session.role === "admin"),
-					machineOfToken
+					principal: session ? {
+						username: session.username,
+						role: session.role,
+						device: session.device
+					} : null,
+					revokeSessions: (device) => auth.dropSessionsForDevice(device)
 				});
 			}
 			if (urlPath.startsWith("/dsh-project-hub/api")) {
@@ -2321,7 +2486,7 @@ server.listen(cfg.port, "0.0.0.0", () => {
 	console.log(`[project-hub] 数据目录: ${cfg.dataDir}`);
 	console.log(`[project-hub] Gitee 令牌: ${providers.gitee ? "已配置" : "未配置（Gitee 同步已禁用）"}`);
 	console.log(`[project-hub] GitHub 令牌: ${providers.github ? "已配置" : "未配置（GitHub 同步已禁用）"}`);
-	console.log(`[project-hub] 用量中枢: /usage-analytics 已挂载；上报机器 ${ingestTokens.size} 台（令牌${ingestTokens.size ? "" : "未"}配置）`);
+	console.log(`[project-hub] 用量中枢: /usage-analytics 已挂载；已建档设备 ${usageHub.machineList().length} 台（各机凭账号密码 + 设备码入网）`);
 	if (cfg.syncIntervalMin > 0) console.log(`[project-hub] 定时同步: 每 ${cfg.syncIntervalMin} 分钟`);
 	scheduleSync();
 });

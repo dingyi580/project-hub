@@ -21,6 +21,8 @@ const DEFAULT_SETTINGS = {
   timezone: 'Asia/Shanghai',
   currency: 'USD',
   retentionDays: 0,
+  /** 关掉后，未建档的设备码一律拒绝注册。加机器时再打开。 */
+  allowNewDevices: true,
 }
 
 function now(): string { return new Date().toISOString() }
@@ -271,8 +273,29 @@ function hostOf(url: string): string {
 
 // ═══ 中枢服务 ═══
 
+/** 请求主体：面板会话（无 device）或设备会话（有 device）。 */
+export interface Principal {
+  username: string
+  role: string
+  device?: string
+}
+
+/** 一台上报机器。设备码由客户端生成并持久化，服务器只认码不认名。 */
+export interface Machine {
+  id: string
+  title: string
+  owner: string
+  hostname: string
+  platform: string
+  firstSeenAt: string
+  lastSeenAt: string | null
+  revokedAt: string | null
+}
+
 export interface UsageHub {
-  handle(req: any, res: any, opts: { isAdmin: boolean; machineOfToken: ((token: string) => string | null) | null }): Promise<void> | void
+  handle(req: any, res: any, opts: { principal: Principal | null; revokeSessions?: (device: string) => number }): Promise<void> | void
+  /** 登录换设备会话时调用：新码自动建档，老码刷新元信息。被吊销的码返回 error。 */
+  registerDevice(code: string, meta: { owner: string; hostname?: string; platform?: string }): { ok: true; machine: Machine } | { ok: false; error: string }
   machineList(): Array<{ id: string; title: string; lastSeenAt: string | null; events: number }>
   eventsCount(): number
 }
@@ -288,7 +311,11 @@ export function createUsageHub(dataDir: string): UsageHub {
   const catalog = loadJson(stateFile, {})
   const settings: any = { ...DEFAULT_SETTINGS, ...(disk.settings || {}), ...(catalog.settings || {}) }
   let pricing: any[] = Array.isArray(catalog.pricing) ? catalog.pricing : []
-  const machines: Record<string, { id: string; title: string; firstSeenAt: string; lastSeenAt: string | null }> = catalog.machines || {}
+  const machines: Record<string, Machine> = catalog.machines || {}
+  for (const m of Object.values(machines)) {
+    // 老档补齐字段，避免下面到处判 undefined
+    m.owner ??= ''; m.hostname ??= ''; m.platform ??= ''; m.revokedAt ??= null
+  }
   const events = loadEvents(eventsFile)
 
   const saveCatalog = () => saveJson(stateFile, { version: VERSION, settings, pricing, machines, meta: { updatedAt: now() } })
@@ -373,8 +400,41 @@ export function createUsageHub(dataDir: string): UsageHub {
   }
 
   const touchMachine = (id: string): void => {
-    if (!machines[id]) machines[id] = { id, title: id, firstSeenAt: now(), lastSeenAt: null }
+    if (!machines[id]) return
     machines[id].lastSeenAt = now()
+  }
+
+  /** 设备建档 / 刷新。设备码由客户端生成，服务器不猜、不合并、不复用。 */
+  function registerDevice(code: string, meta: { owner: string; hostname?: string; platform?: string }): { ok: true; machine: Machine } | { ok: false; error: string } {
+    const id = text(code).trim()
+    if (!/^[A-Za-z0-9_-]{8,64}$/.test(id)) return { ok: false, error: '设备码格式不合法（8-64 位字母数字/下划线/连字符）' }
+    const hostname = text(meta.hostname).trim().slice(0, 64)
+    const platform = text(meta.platform).trim().slice(0, 32)
+    const existing = machines[id]
+    if (existing) {
+      if (existing.revokedAt) return { ok: false, error: '该设备已被吊销，请在面板中恢复或换用新设备码' }
+      if (existing.owner && existing.owner !== meta.owner) return { ok: false, error: '该设备码已归属其他账户' }
+      if (hostname) existing.hostname = hostname
+      if (platform) existing.platform = platform
+      if (!existing.owner) existing.owner = meta.owner
+      existing.lastSeenAt = now()
+      saveCatalog()
+      return { ok: true, machine: existing }
+    }
+    if (settings.allowNewDevices === false) return { ok: false, error: '服务端已关闭新设备注册' }
+    const machine: Machine = {
+      id,
+      title: hostname || id.slice(0, 12),
+      owner: meta.owner,
+      hostname,
+      platform,
+      firstSeenAt: now(),
+      lastSeenAt: now(),
+      revokedAt: null,
+    }
+    machines[id] = machine
+    saveCatalog()
+    return { ok: true, machine }
   }
 
   function addEvent(event: any): void {
@@ -399,15 +459,35 @@ export function createUsageHub(dataDir: string): UsageHub {
     })
   }
 
-  async function handle(req: any, res: any, opts: { isAdmin: boolean; machineOfToken: ((token: string) => string | null) | null }): Promise<void> {
+  async function handle(req: any, res: any, opts: { principal: Principal | null; revokeSessions?: (device: string) => number }): Promise<void> {
     const url = new URL(req.url || '/', 'http://localhost')
     const path = url.pathname.slice(USAGE_API.length) || '/'
+    const principal = opts.principal
+    // 设备会话永远不是管理员——哪怕它是用 admin 账号入网的。
+    // 机器只该做两件事：上报、读。撤回/改定价/改设置必须坐在面板前面做。
+    const isAdmin = principal?.role === 'admin' && !principal.device
     try {
-      // 上报通道：机器令牌（不走会话）。写在最前——这是各机 dsh 的唯一入口。
+      // 探活：未登录只回状态，登录后才给家底。监控探针不需要凭证。
+      if (req.method === 'GET' && path === '/health') {
+        if (!principal) return json(res, 200, response({ status: 'ok' }))
+        return json(res, 200, response({ status: 'ok', collecting: false, hub: true, events: events.size, machines: Object.keys(machines).length, pricing: pricing.length, storage: { directory: root } }))
+      }
+
+      // 除探活外，一律要有身份：面板会话或设备会话。读接口不再裸奔。
+      if (!principal) return json(res, 401, errorResponse('需要登录', 'UNAUTHORIZED'))
+      // 设备会话额外查档：销档或吊销后，令牌即便没过期也一律拒绝。
+      if (principal.device) {
+        const self = machines[principal.device]
+        if (!self) return json(res, 403, errorResponse('设备未建档', 'FORBIDDEN'))
+        if (self.revokedAt) return json(res, 403, errorResponse('该设备已被吊销', 'FORBIDDEN'))
+      }
+
+      // 上报通道：只认设备会话（面板会话不能冒充机器上报）。
       if (req.method === 'POST' && path === '/ingest') {
-        const token = text(req.headers['x-ingest-token']).trim()
-        const machine = opts.machineOfToken?.(token) ?? null
-        if (!machine) return json(res, 401, errorResponse('上报令牌无效', 'UNAUTHORIZED'))
+        const machine = principal.device || ''
+        if (!machine) return json(res, 403, errorResponse('上报需要设备会话，请用设备码登录', 'FORBIDDEN'))
+        if (!machines[machine]) return json(res, 403, errorResponse('设备未建档', 'FORBIDDEN'))
+        if (machines[machine].revokedAt) return json(res, 403, errorResponse('该设备已被吊销', 'FORBIDDEN'))
         const body = await readBody(req)
         const list = Array.isArray(body) ? body : (Array.isArray(body?.events) ? body.events : [])
         if (!list.length) return json(res, 400, errorResponse('events 为空或不是数组'))
@@ -423,7 +503,7 @@ export function createUsageHub(dataDir: string): UsageHub {
         return json(res, 200, response({ accepted, duplicated, rejected, machine, total: events.size }))
       }
       if (req.method === 'DELETE' && path === '/ingest') {
-        if (!opts.isAdmin) return json(res, 403, errorResponse('仅管理员可撤回', 'FORBIDDEN'))
+        if (!isAdmin) return json(res, 403, errorResponse('仅管理员可撤回', 'FORBIDDEN'))
         const body = await readBody(req)
         const ids = Array.isArray(body.ids) ? new Set<string>(body.ids.map((x: unknown) => text(x))) : null
         const source = text(body.source).trim()
@@ -438,12 +518,9 @@ export function createUsageHub(dataDir: string): UsageHub {
         return json(res, 200, response({ removed, total: events.size }))
       }
 
-      if (req.method === 'GET' && path === '/health') {
-        return json(res, 200, response({ status: 'ok', collecting: false, hub: true, events: events.size, machines: Object.keys(machines).length, pricing: pricing.length, storage: { directory: root } }))
-      }
       if (req.method === 'GET' && path === '/settings') return json(res, 200, response(settings))
       if (req.method === 'PUT' && path === '/settings') {
-        if (!opts.isAdmin) return json(res, 403, errorResponse('仅管理员可改设置', 'FORBIDDEN'))
+        if (!isAdmin) return json(res, 403, errorResponse('仅管理员可改设置', 'FORBIDDEN'))
         Object.assign(settings, await readBody(req)); saveCatalog(); return json(res, 200, response(settings))
       }
       // 「工作区」在服务器上即机器：计量司前端的工作区筛选/列表无需改动
@@ -455,7 +532,7 @@ export function createUsageHub(dataDir: string): UsageHub {
       }
       if (req.method === 'GET' && path === '/pricing') return json(res, 200, response(pricing))
       if (req.method === 'POST' && path === '/pricing') {
-        if (!opts.isAdmin) return json(res, 403, errorResponse('仅管理员可改定价', 'FORBIDDEN'))
+        if (!isAdmin) return json(res, 403, errorResponse('仅管理员可改定价', 'FORBIDDEN'))
         const body = await readBody(req)
         const p = normalizePrice(body, null, settings.currency)
         if (!p.vendor) return json(res, 400, errorResponse('供应商不能为空'))
@@ -465,7 +542,7 @@ export function createUsageHub(dataDir: string): UsageHub {
         return json(res, 200, response(p))
       }
       if (req.method === 'PUT' && path === '/pricing') {
-        if (!opts.isAdmin) return json(res, 403, errorResponse('仅管理员可改定价', 'FORBIDDEN'))
+        if (!isAdmin) return json(res, 403, errorResponse('仅管理员可改定价', 'FORBIDDEN'))
         const body = await readBody(req)
         const id = text(body.id).trim()
         const existing = pricing.find((x) => x.id === id)
@@ -478,7 +555,7 @@ export function createUsageHub(dataDir: string): UsageHub {
         return json(res, 200, response(p))
       }
       if (req.method === 'DELETE' && path === '/pricing') {
-        if (!opts.isAdmin) return json(res, 403, errorResponse('仅管理员可改定价', 'FORBIDDEN'))
+        if (!isAdmin) return json(res, 403, errorResponse('仅管理员可改定价', 'FORBIDDEN'))
         const body = await readBody(req)
         pricing = pricing.filter((p) => p.id !== text(body.id)); saveCatalog()
         return json(res, 200, response({ deleted: true }))
@@ -541,6 +618,43 @@ export function createUsageHub(dataDir: string): UsageHub {
         res.end(body)
         return
       }
+      // ── 设备管理 ──
+      if (req.method === 'GET' && path === '/devices') {
+        // 设备会话只看得到自己；面板会话看全部
+        const all = Object.values(machines)
+        const list = principal.device ? all.filter((m) => m.id === principal.device) : all
+        const countOf = (id: string) => { let n = 0; for (const e of events.values()) if (e.machine === id) n += 1; return n }
+        return json(res, 200, response({
+          allowNewDevices: settings.allowNewDevices !== false,
+          devices: list
+            .map((m) => ({ ...m, events: countOf(m.id) }))
+            .sort((a, b) => String(b.lastSeenAt || '').localeCompare(String(a.lastSeenAt || ''))),
+        }))
+      }
+      if (req.method === 'PATCH' && path === '/devices') {
+        if (!isAdmin) return json(res, 403, errorResponse('仅管理员可改设备', 'FORBIDDEN'))
+        const body = await readBody(req)
+        const m = machines[text(body.code).trim()]
+        if (!m) return json(res, 404, errorResponse('设备不存在', 'NOT_FOUND'))
+        const title = text(body.title).trim().slice(0, 64)
+        if (title) m.title = title
+        if (body.revoked === false) m.revokedAt = null
+        saveCatalog()
+        return json(res, 200, response(m))
+      }
+      if (req.method === 'DELETE' && path === '/devices') {
+        if (!isAdmin) return json(res, 403, errorResponse('仅管理员可吊销设备', 'FORBIDDEN'))
+        const body = await readBody(req)
+        const code = text(body.code).trim()
+        const m = machines[code]
+        if (!m) return json(res, 404, errorResponse('设备不存在', 'NOT_FOUND'))
+        m.revokedAt = now()
+        saveCatalog()
+        // 令牌同步作废，不等它自然过期
+        const dropped = opts.revokeSessions?.(code) ?? 0
+        return json(res, 200, response({ code, revokedAt: m.revokedAt, sessionsDropped: dropped }))
+      }
+
       return json(res, 404, errorResponse('not found', 'NOT_FOUND'))
     } catch (error) {
       return json(res, 400, errorResponse(String((error as Error)?.message || error)))
@@ -551,6 +665,7 @@ export function createUsageHub(dataDir: string): UsageHub {
 
   return {
     handle,
+    registerDevice,
     machineList: () => Object.values(machines).map((m) => ({ id: m.id, title: m.title, lastSeenAt: m.lastSeenAt, events: [...events.values()].filter((e) => e.machine === m.id).length })),
     eventsCount: () => events.size,
   }

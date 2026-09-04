@@ -33,14 +33,15 @@ const providers: Partial<Record<string, GitProvider>> = {
 }
 const syncer = createSyncer(cfg, providers)
 
-// 用量统计中枢（对齐 dsh usage-analytics）：机器令牌表
+// 用量统计中枢（对齐 dsh usage-analytics）。各机凭「账号密码 + 设备码」登录换设备会话，
+// 之后只带 Authorization: Bearer，密码不落地在客户端。
 const usageHub = createUsageHub(cfg.dataDir)
-const ingestTokens = new Map<string, string>()
-for (const pair of cfg.usageIngestTokens.split(',').map((s) => s.trim()).filter(Boolean)) {
-  const idx = pair.indexOf(':')
-  if (idx > 0) ingestTokens.set(pair.slice(idx + 1), pair.slice(0, idx))
+const DEVICE_SESSION_TTL = 365 * 24 * 60 * 60 * 1000
+
+function bearerToken(req: IncomingMessage): string | undefined {
+  const raw = String(req.headers.authorization ?? '')
+  return raw.toLowerCase().startsWith('bearer ') ? raw.slice(7).trim() || undefined : undefined
 }
-const machineOfToken = (token: string): string | null => ingestTokens.get(token) ?? null
 
 // ═══ 小帮手 ═══
 
@@ -664,10 +665,33 @@ const server = createServer((req, res) => {
       // 用量统计中枢：/usage-analytics/*（ingest 走机器令牌，其余走面板会话）
       const urlPath = (req.url ?? '/').split('?')[0]
       if (urlPath.startsWith(USAGE_API)) {
-        const session = auth.checkSession(readCookie(req, COOKIE_NAME))
+        // 设备入网：账号密码 + 自报设备码 → 换一枚绑定该设备的长期会话。
+        if (req.method === 'POST' && urlPath === USAGE_API + '/enroll') {
+          const key = clientKey(req)
+          const locked = auth.lockRemaining(key)
+          if (locked > 0) {
+            return send(res, 429, { ok: false, error: `尝试过于频繁，请 ${Math.ceil(locked / 60000)} 分钟后再试` }, {
+              'retry-after': String(Math.ceil(locked / 1000)),
+            })
+          }
+          const body = await readBody(req)
+          const u = auth.verify(String(body.username ?? ''), String(body.password ?? ''))
+          auth.recordLoginResult(key, Boolean(u))
+          if (!u) return fail(res, 401, '用户名或密码不正确')
+          const reg = usageHub.registerDevice(String(body.deviceCode ?? ''), {
+            owner: u.username,
+            hostname: String(body.hostname ?? ''),
+            platform: String(body.platform ?? ''),
+          })
+          if (!reg.ok) return fail(res, 403, reg.error)
+          const { token, maxAge } = auth.createSession(u.username, { ttlMs: DEVICE_SESSION_TTL, device: reg.machine.id })
+          return ok(res, { token, expiresIn: maxAge, machine: { id: reg.machine.id, title: reg.machine.title } })
+        }
+        // 面板走 Cookie，各机 dsh 走 Bearer——同一套账号，两种载体。
+        const session = auth.checkSession(bearerToken(req) ?? readCookie(req, COOKIE_NAME))
         return await usageHub.handle(req, res, {
-          isAdmin: Boolean(session && session.role === 'admin'),
-          machineOfToken,
+          principal: session ? { username: session.username, role: session.role, device: session.device } : null,
+          revokeSessions: (device: string) => auth.dropSessionsForDevice(device),
         })
       }
 
@@ -696,7 +720,7 @@ server.listen(cfg.port, '0.0.0.0', () => {
   console.log(`[project-hub] 数据目录: ${cfg.dataDir}`)
   console.log(`[project-hub] Gitee 令牌: ${providers.gitee ? '已配置' : '未配置（Gitee 同步已禁用）'}`)
   console.log(`[project-hub] GitHub 令牌: ${providers.github ? '已配置' : '未配置（GitHub 同步已禁用）'}`)
-  console.log(`[project-hub] 用量中枢: /usage-analytics 已挂载；上报机器 ${ingestTokens.size} 台（令牌${ingestTokens.size ? '' : '未'}配置）`)
+  console.log(`[project-hub] 用量中枢: /usage-analytics 已挂载；已建档设备 ${usageHub.machineList().length} 台（各机凭账号密码 + 设备码入网）`)
   if (cfg.syncIntervalMin > 0) console.log(`[project-hub] 定时同步: 每 ${cfg.syncIntervalMin} 分钟`)
   scheduleSync()
 })
