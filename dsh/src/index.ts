@@ -19,7 +19,7 @@ import { dirname, join } from 'node:path'
 import { homedir, hostname } from 'node:os'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import z from 'schemastery'
-import { enroll, ensureDeviceCode, loadHub, projectPayload, pushProjects, pushUsage, saveHub, type HubState } from './hub-sync.js'
+import { enroll, ensureDeviceCode, hubGet, loadHub, projectPayload, pushProjects, pushUsage, saveHub, type HubState } from './hub-sync.js'
 
 // ═══ 数据模型 ═══
 
@@ -757,6 +757,13 @@ export function apply(ctx: AppContext, config: Config): void {
           hub = next
           saveHub(hubFile, hub)
           return send(res, 200, { ok: true, hub: hubPublic() })
+        }
+        if (req.method === 'GET' && path === '/hub/proxy') {
+          // 面板要看服务端数据，浏览器没有设备令牌，这里带令牌代取（只读白名单）
+          const target = url.searchParams.get('path') ?? ''
+          const rest = new URLSearchParams(url.searchParams)
+          rest.delete('path')
+          return send(res, 200, { ok: true, upstream: await hubGet(hub, target, rest.toString()) })
         }
         if (req.method === 'POST' && path === '/hub/sync') {
           return send(res, 200, { ok: true, result: await runHubSync(true) })

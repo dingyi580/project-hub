@@ -365,7 +365,10 @@ export interface UsageHub {
   handle(req: any, res: any, opts: { principal: Principal | null; revokeSessions?: (device: string) => number }): Promise<void> | void
   /** 登录换设备会话时调用：新码自动建档，老码刷新元信息。被吊销的码返回 error。 */
   registerDevice(code: string, meta: { owner: string; hostname?: string; platform?: string }): { ok: true; machine: Machine } | { ok: false; error: string }
-  machineList(): Array<{ id: string; title: string; lastSeenAt: string | null; events: number }>
+  /** 传 owner 则只列该账号名下的机器；不传 = 全部（面板管理员用）。 */
+  machineList(owner?: string): Array<{ id: string; title: string; lastSeenAt: string | null; events: number }>
+  /** 某账号名下的机器码集合。 */
+  machinesOwnedBy(owner: string): Set<string>
   eventsCount(): number
 }
 
@@ -502,7 +505,7 @@ export function createUsageHub(dataDir: string): UsageHub {
    * 只有当请求的时区和 rollup 建桶时区不同（前端固定北京时间，基本不会发生），
    * 才退回逐条扫原始事件——慢，但结果对。
    */
-  const filterEvents = (query: URLSearchParams): any[] => {
+  const filterEvents = (query: URLSearchParams, allow?: Set<string> | null): any[] => {
     const from = query.get('from') ? Date.parse(String(query.get('from'))) : 0
     const to = query.get('to') ? Date.parse(String(query.get('to'))) + DAY : Date.now() + DAY
     const machine = query.get('machine') || query.get('workspaceId') || ''
@@ -510,6 +513,7 @@ export function createUsageHub(dataDir: string): UsageHub {
     const model = query.get('model') || ''
     const tz = query.get('tz') || settings.timezone
     const hit = (e: any) => e.ts >= from && e.ts < to
+      && (!allow || allow.has(e.machine || 'unknown'))
       && (!machine || (e.machine || 'unknown') === machine)
       && (!vendor || e.vendor === vendor) && (!model || e.model === model)
     if (tz === settings.timezone) {
@@ -523,7 +527,7 @@ export function createUsageHub(dataDir: string): UsageHub {
   }
 
   /** 导出/下钻要的是逐条原始事件，不是预聚合单元格——始终流式读磁盘。 */
-  const filterRawEvents = (query: URLSearchParams): any[] => {
+  const filterRawEvents = (query: URLSearchParams, allow?: Set<string> | null): any[] => {
     const from = query.get('from') ? Date.parse(String(query.get('from'))) : 0
     const to = query.get('to') ? Date.parse(String(query.get('to'))) + DAY : Date.now() + DAY
     const machine = query.get('machine') || query.get('workspaceId') || ''
@@ -532,6 +536,7 @@ export function createUsageHub(dataDir: string): UsageHub {
     const out: any[] = []
     scanEvents(eventsFile, 0, (e) => {
       if (e.ts >= from && e.ts < to
+        && (!allow || allow.has(e.machine || 'unknown'))
         && (!machine || (e.machine || 'unknown') === machine)
         && (!vendor || e.vendor === vendor) && (!model || e.model === model)) out.push(e)
     })
@@ -610,6 +615,13 @@ export function createUsageHub(dataDir: string): UsageHub {
     })
   }
 
+  /** 某账号名下的机器码集合。用于把「可见范围」限死在自己的机器上。 */
+  function machinesOwnedBy(owner: string): Set<string> {
+    const out = new Set<string>()
+    for (const m of Object.values(machines)) if (m.owner === owner) out.add(m.id)
+    return out
+  }
+
   async function handle(req: any, res: any, opts: { principal: Principal | null; revokeSessions?: (device: string) => number }): Promise<void> {
     const url = new URL(req.url || '/', 'http://localhost')
     const path = url.pathname.slice(USAGE_API.length) || '/'
@@ -632,6 +644,10 @@ export function createUsageHub(dataDir: string): UsageHub {
         if (!self) return json(res, 403, errorResponse('设备未建档', 'FORBIDDEN'))
         if (self.revokedAt) return json(res, 403, errorResponse('该设备已被吊销', 'FORBIDDEN'))
       }
+
+      // 可见边界按账号算：我名下的机器互相看得见（要的就是「全部设备」这一档），
+      // 别人账号的机器彼此隔离。管理员面板会话看全部。
+      const visible = isAdmin ? null : machinesOwnedBy(principal.username)
 
       // 上报通道：只认设备会话（面板会话不能冒充机器上报）。
       if (req.method === 'POST' && path === '/ingest') {
@@ -735,7 +751,7 @@ export function createUsageHub(dataDir: string): UsageHub {
         return json(res, 200, response({ vendors }))
       }
       if (req.method === 'GET' && path === '/overview') {
-        const list = filterEvents(url.searchParams)
+        const list = filterEvents(url.searchParams, visible)
         const timezone = url.searchParams.get('tz') || settings.timezone
         const totals = metrics(list)
         const groupByParam = url.searchParams.get('groupBy') || ''
@@ -746,16 +762,16 @@ export function createUsageHub(dataDir: string): UsageHub {
         return json(res, 200, response({ totals, rows, workspaceTotals: machineTotals, vendorTotals, workspaceModelTotals: machineModelTotals, machineTotals }))
       }
       if (req.method === 'GET' && path === '/hierarchy') {
-        const list = filterEvents(url.searchParams)
+        const list = filterEvents(url.searchParams, visible)
         return json(res, 200, response({ totals: metrics(list), tree: hierarchy(list, url.searchParams.get('tz') || settings.timezone) }))
       }
       if (req.method === 'GET' && path === '/timeseries') {
-        const list = filterEvents(url.searchParams)
+        const list = filterEvents(url.searchParams, visible)
         const bucket = url.searchParams.get('bucket') === 'hour' ? 'hour' : 'date'
         return json(res, 200, response({ bucket, rows: aggregateRows(list, [bucket], url.searchParams.get('tz') || settings.timezone) }))
       }
       if (req.method === 'GET' && path === '/heatmap') {
-        const list = filterEvents(url.searchParams)
+        const list = filterEvents(url.searchParams, visible)
         const metric = ['calls', 'totalTokens', 'cost', 'errors'].includes(String(url.searchParams.get('metric'))) ? String(url.searchParams.get('metric')) : 'calls'
         const rows = aggregateRows(list, ['date'], url.searchParams.get('tz') || settings.timezone).map((r: any) => ({ date: r.date, value: r.metrics[metric] || 0, metrics: r.metrics }))
         return json(res, 200, response({ metric, days: rows }))
@@ -769,9 +785,9 @@ export function createUsageHub(dataDir: string): UsageHub {
       }
       // ── 设备管理 ──
       if (req.method === 'GET' && path === '/devices') {
-        // 设备会话只看得到自己；面板会话看全部
+        // 同一账号名下的机器全给——前端「全部设备 / 某台设备」这个下拉就靠它
         const all = Object.values(machines)
-        const list = principal.device ? all.filter((m) => m.id === principal.device) : all
+        const list = visible ? all.filter((m) => visible.has(m.id)) : all
         const countOf = (id: string) => { let n = 0; for (const c of rollup.values()) if (c.machine === id) n += c.calls; return n }
         return json(res, 200, response({
           allowNewDevices: settings.allowNewDevices !== false,
@@ -815,10 +831,13 @@ export function createUsageHub(dataDir: string): UsageHub {
   return {
     handle,
     registerDevice,
-    machineList: () => Object.values(machines).map((m) => {
-      let n = 0; for (const c of rollup.values()) if (c.machine === m.id) n += c.calls
-      return { id: m.id, title: m.title, lastSeenAt: m.lastSeenAt, events: n }
-    }),
+    machinesOwnedBy,
+    machineList: (owner?: string) => Object.values(machines)
+      .filter((m) => !owner || m.owner === owner)
+      .map((m) => {
+        let n = 0; for (const c of rollup.values()) if (c.machine === m.id) n += c.calls
+        return { id: m.id, title: m.title, lastSeenAt: m.lastSeenAt, events: n }
+      }),
     eventsCount: () => seenIds.size,
   }
 }

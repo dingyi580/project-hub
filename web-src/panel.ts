@@ -54,8 +54,14 @@ interface Project {
   description: string
   status: 'idea' | 'active' | 'paused' | 'done'
   progress: number
-  workspaces: string[]
-  repos?: string[]
+  /** 服务端项目没有这个字段——旧本地面板留下的，读的时候一律当可能不存在。 */
+  workspaces?: string[]
+  repos?: any[]
+  /** 'git' = 服务端自己从远端拉的；'device' = 某台机推上来的本地项目。 */
+  origin?: 'git' | 'device'
+  /** 这个项目在哪几台机上出现过。 */
+  machines?: string[]
+  localPath?: string
   lastGitSyncAt?: string | null
   createdAt: string
   updatedAt: string
@@ -1678,6 +1684,8 @@ export function buildOverlay(close?: () => void): HTMLElement {
     projects: [], unassigned: [], meta: { lastArchiveAt: null }
   }
   let workspaces: Workspace[] = []
+  let machines: Array<{ id: string; title: string }> = []
+  let machineFilter = '' // 空 = 全部设备汇总
   let activeTab = 'all'
   let searchKeyword = ''
   let detailId: string | null = null
@@ -1695,6 +1703,7 @@ export function buildOverlay(close?: () => void): HTMLElement {
       </div>
     </div>
     <div style="display:flex; align-items:center; gap:12px;">
+      <select class="dsh-ph-btn" id="sel-machine" title="按设备筛选卷宗"><option value="">🖧 全部设备</option></select>
       <button class="dsh-ph-btn dsh-ph-btn-primary" id="btn-new"><span>＋</span> 签署立项</button>
       <button class="dsh-ph-btn" id="btn-archive"><span>↻</span> 同步最新进展</button>
       <button class="dsh-ph-btn dsh-ph-btn-icon dsh-ph-btn-close" id="btn-close" title="按 ESC 退出">✕</button>
@@ -1734,6 +1743,13 @@ export function buildOverlay(close?: () => void): HTMLElement {
       btnArchive.innerHTML = `<span>↻</span> 同步最新进展`
     }
   })
+
+  const selMachine = nav.querySelector('#sel-machine') as HTMLSelectElement
+  selMachine.onchange = () => {
+    machineFilter = selMachine.value
+    detailId = null // 换设备后原来那卷可能已经不在列表里
+    void refresh()
+  }
 
   nav.querySelector('#btn-new')?.addEventListener('click', () => openCreateModal())
 
@@ -1993,7 +2009,7 @@ export function buildOverlay(close?: () => void): HTMLElement {
 
     for (const p of list) {
       const cfg = STATUS_CONFIG[p.status] || STATUS_CONFIG.idea
-      const boundWs = workspaces.filter((w) => p.workspaces.includes(w.id))
+      const onMachines = (p.machines ?? []).map((id) => machines.find((m) => m.id === id)?.title || id)
       const card = document.createElement('div')
       card.className = 'dsh-ph-card'
       card.onclick = () => {
@@ -2023,7 +2039,7 @@ export function buildOverlay(close?: () => void): HTMLElement {
           </div>
           <div class="dsh-ph-card-foot">
             <div class="dsh-ph-ws-chips">
-              ${boundWs.length ? boundWs.map((w) => `<span class="dsh-ph-ws-chip-sm" title="${w.path}">📁 ${w.title}</span>`).join('') : '<span style="color:#6f7c99;">未关联工坊工作区</span>'}
+              ${onMachines.length ? onMachines.map((t) => `<span class="dsh-ph-ws-chip-sm" title="${esc(p.localPath || '')}">${p.origin === 'device' ? '🖥' : '🌿'} ${esc(t)}</span>`).join('') : '<span style="color:#6f7c99;">未标注归属设备</span>'}
             </div>
             <span>${timeAgo(p.updatedAt)}</span>
           </div>
@@ -2436,13 +2452,14 @@ export function buildOverlay(close?: () => void): HTMLElement {
       wsPicker.innerHTML = `<span style="font-size:12px;color:#8a9fc4;">暂无可绑定的活跃工作区</span>`
     } else {
       for (const w of workspaces) {
-        const isSelected = p.workspaces.includes(w.id)
+        const isSelected = (p.workspaces ?? []).includes(w.id)
         const chip = document.createElement('div')
         chip.className = `dsh-ph-ws-pill ${isSelected ? 'checked' : ''}`
         chip.innerHTML = `<span>${isSelected ? '✓' : '＋'}</span> <span>${w.title}</span>`
         chip.title = w.path
         chip.onclick = async () => {
-          const next = isSelected ? p.workspaces.filter((id) => id !== w.id) : [...p.workspaces, w.id]
+          const cur = p.workspaces ?? []
+          const next = isSelected ? cur.filter((id) => id !== w.id) : [...cur, w.id]
           await api('/project/update', { id: p.id, workspaces: next })
           showToast(isSelected ? `已解绑 ${w.title}` : `已关联 ${w.title}`)
           await refresh()
@@ -2573,13 +2590,20 @@ export function buildOverlay(close?: () => void): HTMLElement {
   // ─── 数据刷新 ───
   async function refresh(): Promise<void> {
     try {
-      const [st, ws] = await Promise.all([api('/state'), api('/workspaces')])
+      const q = machineFilter ? `/state?machine=${encodeURIComponent(machineFilter)}` : '/state'
+      const [st, ws] = await Promise.all([api(q), api('/workspaces')])
       state = {
         projects: st.projects ?? [],
         unassigned: st.unassigned ?? [],
         meta: st.meta ?? { lastArchiveAt: null },
       }
       workspaces = ws.workspaces ?? []
+      machines = st.machines ?? []
+      // 下拉每次按服务端返回的设备表重建，机器下线/吊销后不会留幽灵选项
+      selMachine.innerHTML = ''
+      selMachine.appendChild(new Option('🖧 全部设备', ''))
+      for (const m of machines) selMachine.appendChild(new Option(`🖥 ${m.title || m.id}`, m.id))
+      selMachine.value = machines.some((m) => m.id === machineFilter) ? machineFilter : (machineFilter = '')
       render()
     } catch (e: any) {
       content.innerHTML = `

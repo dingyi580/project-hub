@@ -561,10 +561,19 @@ async function handleApi(req: IncomingMessage, res: ServerResponse): Promise<voi
   }
 
   if (method === 'GET' && path === '/state') {
+    // 可见边界按账号算：管理员面板看全部，其他会话（含各机的设备会话）
+    // 只看自己名下机器上的项目 + 服务端自己从 Git 拉的那批。
+    const visible = isAdmin ? null : usageHub.machinesOwnedBy(session.username)
+    // git 项目是服务端自己从远端拉的，算服务端的家底：viewer 账号只配看自己机器上的，
+    // 别把管理员的仓库清单顺带漏出去。
+    const seeServerGit = session.role === 'admin'
+    const mine = visible
+      ? store.all().filter((p) => (seeServerGit && p.origin === 'git') || p.machines.some((m) => visible.has(m)))
+      : store.all()
     // machine 为空 = 全部设备汇总；给定设备码 = 只看那台上的项目
     const want = String(url.searchParams.get('machine') ?? '').trim()
-    const projects = want ? store.all().filter((p) => p.machines.includes(want)) : store.all()
-    return ok(res, { projects, meta: store.meta(), machines: usageHub.machineList() })
+    const projects = want ? mine.filter((p) => p.machines.includes(want)) : mine
+    return ok(res, { projects, meta: store.meta(), machines: usageHub.machineList(isAdmin ? undefined : session.username) })
   }
 
   if (method === 'GET' && path === '/pulls') {

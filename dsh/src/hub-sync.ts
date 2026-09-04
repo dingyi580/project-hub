@@ -101,10 +101,30 @@ async function hubFetch(state: HubState, path: string, init: RequestInit = {}): 
   return body
 }
 
+/**
+ * 只读转发：面板要看服务端的汇总数据，但浏览器没有设备令牌，
+ * 由插件带令牌代取。白名单限死在只读接口上，不做通用代理。
+ */
+const PROXY_OK = /^\/(usage-analytics\/(overview|hierarchy|timeseries|heatmap|devices|catalog|pricing|health|workspaces)|api\/state)$/
+
+export async function hubGet(state: HubState, path: string, query: string): Promise<any> {
+  if (!state.baseUrl || !state.token) throw new Error('尚未入网')
+  if (!PROXY_OK.test(path)) throw new Error('不允许转发的路径: ' + path)
+  return hubFetch(state, path + (query ? '?' + query : ''), { method: 'GET' })
+}
+
 /** 入网：用账号密码换一枚绑本机设备码的长期令牌。密码用完即弃，不写盘。 */
 export async function enroll(state: HubState, input: { baseUrl: string; username: string; password: string; hostname: string }): Promise<{ machine: any }> {
-  state.baseUrl = String(input.baseUrl || '').trim().replace(/\/+$/, '')
-  if (!/^https?:\/\//.test(state.baseUrl)) throw new Error('服务端地址要以 http:// 或 https:// 开头')
+  const next = String(input.baseUrl || '').trim().replace(/\/+$/, '')
+  if (!/^https?:\/\//.test(next)) throw new Error('服务端地址要以 http:// 或 https:// 开头')
+  // 换了服务端就把游标归零，重新全量推一遍。
+  // 服务端按事件 id 去重，重推不会重复计账；不归零反而会漏掉换机之前的全部历史。
+  if (next !== state.baseUrl) {
+    state.usageOffset = 0
+    state.lastUsageAt = null
+    state.lastProjectAt = null
+  }
+  state.baseUrl = next
   state.hostname = input.hostname
   const body = await hubFetch({ ...state, token: '' }, '/usage-analytics/enroll', {
     method: 'POST',

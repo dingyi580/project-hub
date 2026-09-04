@@ -917,7 +917,26 @@ export function apply(ctx: ClientContext): void {
 
 const UA_API = '/usage-analytics'
 
+/**
+ * 看哪份数据：'local' = 本机 dsh 自己的库；'hub' = 自建服务端的汇总库。
+ * 选 hub 时再配 uaMachine 决定看全部设备还是某一台（空 = 全部）。
+ * 服务端数据不往本机复制——面板直接透过插件带令牌代取，避免双向同步那一堆坑。
+ */
+let uaSource: 'local' | 'hub' = 'local'
+let uaMachine = ''
+
 async function uaApi(path: string, init?: RequestInit): Promise<any> {
+  const isRead = !init?.method || init.method === 'GET'
+  if (uaSource === 'hub' && isRead) {
+    const [pathname, query] = path.split('?')
+    const qs = new URLSearchParams(query || '')
+    if (uaMachine) qs.set('machine', uaMachine)
+    qs.set('path', UA_API + pathname)
+    const res = await fetch(`${API}/hub/proxy?${qs.toString()}`)
+    const payload = await res.json().catch(() => ({}))
+    if (!res.ok || payload?.ok === false) throw new Error(payload?.error || '中枢接口请求失败')
+    return payload.upstream?.data
+  }
   const res = await fetch(UA_API + path, {
     ...init,
     headers: { 'content-type': 'application/json', ...(init?.headers || {}) },
@@ -925,6 +944,16 @@ async function uaApi(path: string, init?: RequestInit): Promise<any> {
   const payload = await res.json().catch(() => ({}))
   if (!res.ok || payload?.ok === false) throw new Error(payload?.error?.message || '计量司接口请求失败')
   return payload.data
+}
+
+/** 服务端的设备清单（本机模式下用不上）。失败返回空数组，面板照常显示本机数据。 */
+async function uaDevices(): Promise<Array<{ id: string; title: string }>> {
+  try {
+    const res = await fetch(`${API}/hub/proxy?path=${encodeURIComponent('/usage-analytics/devices')}`)
+    const payload = await res.json().catch(() => ({}))
+    if (!res.ok || payload?.ok === false) return []
+    return (payload.upstream?.data?.devices ?? []).map((d: any) => ({ id: d.id, title: d.title || d.id }))
+  } catch { return [] }
 }
 
 const uaFmt = (v: unknown, digits = 0): string =>
@@ -1277,10 +1306,28 @@ function renderUaOverview(host: HTMLElement): void {
   UA_METRICS.forEach((m) => trendMetric.appendChild(new Option(m.label, m.key)))
   const heatMetric = document.createElement('select')
   UA_METRICS.filter((m) => m.kind !== 'rate').forEach((m) => heatMetric.appendChild(new Option(m.label, m.key)))
+  // 数据源 + 设备：本机看自己，服务器可看全部设备或单独某一台
+  const source = document.createElement('select')
+  source.append(new Option('本机', 'local'), new Option('服务器', 'hub'))
+  source.value = uaSource
+  const device = document.createElement('select')
+  device.append(new Option('全部设备', ''))
+  device.value = uaMachine
+  device.style.display = uaSource === 'hub' ? '' : 'none'
   const status = document.createElement('span')
   status.className = 'dsh-ua-muted'
-  toolbar.append('范围 ', range, ' 趋势粒度 ', bucket, ' 趋势口径 ', trendMetric, ' 热力口径 ', heatMetric, status)
+  toolbar.append('数据 ', source, ' ', device, ' 范围 ', range, ' 趋势粒度 ', bucket, ' 趋势口径 ', trendMetric, ' 热力口径 ', heatMetric, status)
   host.appendChild(toolbar)
+
+  async function fillDevices(): Promise<void> {
+    const list = await uaDevices()
+    device.textContent = ''
+    device.appendChild(new Option('全部设备', ''))
+    list.forEach((d) => device.appendChild(new Option(d.title, d.id)))
+    if (!list.some((d) => d.id === uaMachine)) uaMachine = ''
+    device.value = uaMachine
+    if (uaSource === 'hub' && list.length === 0) status.textContent = '尚未入网或服务端无设备'
+  }
 
   const kpis = document.createElement('div')
   kpis.className = 'dsh-ua-kpis'
@@ -1333,7 +1380,105 @@ function renderUaOverview(host: HTMLElement): void {
   bucket.onchange = refreshUa
   trendMetric.onchange = refreshUa
   heatMetric.onchange = refreshUa
+  source.onchange = () => {
+    uaSource = source.value === 'hub' ? 'hub' : 'local'
+    uaMachine = ''
+    device.style.display = uaSource === 'hub' ? '' : 'none'
+    if (uaSource === 'hub') void fillDevices().then(refreshUa)
+    else void refreshUa()
+  }
+  device.onchange = () => { uaMachine = device.value; void refreshUa() }
+  if (uaSource === 'hub') void fillDevices()
   void refreshUa()
+}
+
+/** 中枢：入网、状态、手动同步。密码只在提交那一刻存在于输入框，不写任何地方。 */
+async function renderUaHub(host: HTMLElement): Promise<void> {
+  host.textContent = ''
+  const statusPanel = uaPanel('中枢连接状态')
+  const formPanel = uaPanel('入网 —— 填服务端地址与面板账号，换取本机设备令牌')
+  host.append(statusPanel.section, formPanel.section)
+
+  const line = (k: string, v: string): HTMLElement => {
+    const row = document.createElement('div')
+    row.className = 'dsh-ua-kpi'
+    row.innerHTML = `<span class="dsh-ua-kpi-label">${esc(k)}</span><span class="dsh-ua-kpi-value">${esc(v)}</span>`
+    return row
+  }
+
+  async function paint(): Promise<void> {
+    statusPanel.body.textContent = ''
+    const grid = document.createElement('div')
+    grid.className = 'dsh-ua-kpis'
+    let hub: any = {}
+    try { hub = (await api('/hub')).hub ?? {} } catch (e: any) { grid.appendChild(line('读取失败', e?.message || String(e))) }
+    grid.append(
+      line('状态', hub.configured ? '已入网' : '未入网'),
+      line('服务端', hub.baseUrl || '—'),
+      line('设备码', hub.deviceCode || '—'),
+      line('机器名', hub.hostname || '—'),
+      line('上次用量同步', hub.lastUsageAt ? timeAgo(hub.lastUsageAt) : '—'),
+      line('上次项目同步', hub.lastProjectAt ? timeAgo(hub.lastProjectAt) : '—'),
+      line('同步间隔', `${hub.intervalMin ?? '—'} 分钟`),
+      line('最近错误', hub.lastError || '无'),
+    )
+    statusPanel.body.appendChild(grid)
+
+    const actions = document.createElement('div')
+    actions.className = 'dsh-ua-toolbar'
+    const syncBtn = uaBtn('⇅ 立即同步')
+    syncBtn.onclick = async () => {
+      syncBtn.disabled = true
+      syncBtn.textContent = '同步中…'
+      try {
+        const r = await api('/hub/sync', {})
+        showToast(`同步完成：用量 ${r.result?.usage?.sent ?? 0} 条`, '⇅')
+      } catch (e: any) { showToast(e?.message || '同步失败', '⚠️') }
+      syncBtn.disabled = false
+      syncBtn.textContent = '⇅ 立即同步'
+      void paint()
+    }
+    const pathToggle = document.createElement('label')
+    const cb = document.createElement('input')
+    cb.type = 'checkbox'
+    cb.checked = Boolean(hub.pushLocalPath)
+    cb.onchange = async () => {
+      try { await api('/hub/settings', { pushLocalPath: cb.checked }) } catch { cb.checked = !cb.checked }
+    }
+    pathToggle.append(cb, document.createTextNode(' 上报本地全路径（默认只推目录名+哈希）'))
+    const offBtn = uaBtn('⏻ 断开')
+    offBtn.onclick = async () => {
+      try { await api('/hub/disconnect', {}); showToast('已断开，设备码保留', '⏻') } catch (e: any) { showToast(e?.message || '失败', '⚠️') }
+      void paint()
+    }
+    if (hub.configured) actions.append(syncBtn, offBtn, pathToggle)
+    statusPanel.body.appendChild(actions)
+  }
+
+  const baseUrl = document.createElement('input')
+  baseUrl.placeholder = 'https://hub.example.com'
+  const username = document.createElement('input')
+  username.placeholder = '账号'
+  const password = document.createElement('input')
+  password.type = 'password'
+  password.placeholder = '密码（只用于换取令牌，不会保存）'
+  const submit = uaBtn('⚿ 入网')
+  submit.onclick = async () => {
+    submit.disabled = true
+    try {
+      await api('/hub/enroll', { baseUrl: baseUrl.value.trim(), username: username.value.trim(), password: password.value })
+      password.value = '' // 用完立刻从输入框抹掉
+      showToast('入网成功', '⚿')
+    } catch (e: any) { showToast(e?.message || '入网失败', '⚠️') }
+    submit.disabled = false
+    void paint()
+  }
+  const form = document.createElement('div')
+  form.className = 'dsh-ua-form'
+  form.append(uaField('服务端地址', baseUrl, true), uaField('账号', username), uaField('密码', password), uaField('', submit))
+  formPanel.body.appendChild(form)
+
+  await paint()
 }
 
 interface CatalogModel { id: string; calls: number; configured: boolean; lastSeen: string | null }
@@ -1929,6 +2074,9 @@ function buildOverlay(close: () => void): HTMLElement {
         </button>
         <button class="dsh-ph-menu-item ${activeTab === 'ua-projects' && !detailId ? 'active' : ''}" data-tab="ua-projects">
           <span>🏛️ 工坊司务·工作区消耗</span>
+        </button>
+        <button class="dsh-ph-menu-item ${activeTab === 'ua-hub' && !detailId ? 'active' : ''}" data-tab="ua-hub">
+          <span>🜲 星槎驿站·多端中枢</span>
         </button>
       </div>
       <div class="dsh-ph-aside-actions">
@@ -2611,6 +2759,7 @@ function buildOverlay(close: () => void): HTMLElement {
 
     if (activeTab === 'ua-pricing') void renderUaPricing(host)
     else if (activeTab === 'ua-projects') void renderUaProjects(host)
+    else if (activeTab === 'ua-hub') void renderUaHub(host)
     else renderUaOverview(host)
   }
 

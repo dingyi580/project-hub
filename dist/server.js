@@ -1623,14 +1623,14 @@ function createUsageHub(dataDir) {
 	* 只有当请求的时区和 rollup 建桶时区不同（前端固定北京时间，基本不会发生），
 	* 才退回逐条扫原始事件——慢，但结果对。
 	*/
-	const filterEvents = (query) => {
+	const filterEvents = (query, allow) => {
 		const from = query.get("from") ? Date.parse(String(query.get("from"))) : 0;
 		const to = query.get("to") ? Date.parse(String(query.get("to"))) + DAY : Date.now() + DAY;
 		const machine = query.get("machine") || query.get("workspaceId") || "";
 		const vendor = query.get("vendor") || "";
 		const model = query.get("model") || "";
 		const tz = query.get("tz") || settings.timezone;
-		const hit = (e) => e.ts >= from && e.ts < to && (!machine || (e.machine || "unknown") === machine) && (!vendor || e.vendor === vendor) && (!model || e.model === model);
+		const hit = (e) => e.ts >= from && e.ts < to && (!allow || allow.has(e.machine || "unknown")) && (!machine || (e.machine || "unknown") === machine) && (!vendor || e.vendor === vendor) && (!model || e.model === model);
 		if (tz === settings.timezone) {
 			const out = [];
 			for (const cell of rollup.values()) if (hit(cell)) out.push(cell);
@@ -1643,7 +1643,7 @@ function createUsageHub(dataDir) {
 		return out;
 	};
 	/** 导出/下钻要的是逐条原始事件，不是预聚合单元格——始终流式读磁盘。 */
-	const filterRawEvents = (query) => {
+	const filterRawEvents = (query, allow) => {
 		const from = query.get("from") ? Date.parse(String(query.get("from"))) : 0;
 		const to = query.get("to") ? Date.parse(String(query.get("to"))) + DAY : Date.now() + DAY;
 		const machine = query.get("machine") || query.get("workspaceId") || "";
@@ -1651,7 +1651,7 @@ function createUsageHub(dataDir) {
 		const model = query.get("model") || "";
 		const out = [];
 		scanEvents(eventsFile, 0, (e) => {
-			if (e.ts >= from && e.ts < to && (!machine || (e.machine || "unknown") === machine) && (!vendor || e.vendor === vendor) && (!model || e.model === model)) out.push(e);
+			if (e.ts >= from && e.ts < to && (!allow || allow.has(e.machine || "unknown")) && (!machine || (e.machine || "unknown") === machine) && (!vendor || e.vendor === vendor) && (!model || e.model === model)) out.push(e);
 		});
 		return out;
 	};
@@ -1818,6 +1818,12 @@ function createUsageHub(dataDir) {
 			req.on("error", () => resolveBody({}));
 		});
 	}
+	/** 某账号名下的机器码集合。用于把「可见范围」限死在自己的机器上。 */
+	function machinesOwnedBy(owner) {
+		const out = /* @__PURE__ */ new Set();
+		for (const m of Object.values(machines)) if (m.owner === owner) out.add(m.id);
+		return out;
+	}
 	async function handle(req, res, opts) {
 		const url = new URL(req.url || "/", "http://localhost");
 		const path = url.pathname.slice(16) || "/";
@@ -1843,6 +1849,7 @@ function createUsageHub(dataDir) {
 				if (!self) return json(res, 403, errorResponse("设备未建档", "FORBIDDEN"));
 				if (self.revokedAt) return json(res, 403, errorResponse("该设备已被吊销", "FORBIDDEN"));
 			}
+			const visible = isAdmin ? null : machinesOwnedBy(principal.username);
 			if (req.method === "POST" && path === "/ingest") {
 				const machine = principal.device || "";
 				if (!machine) return json(res, 403, errorResponse("上报需要设备会话，请用设备码登录", "FORBIDDEN"));
@@ -1991,7 +1998,7 @@ function createUsageHub(dataDir) {
 				return json(res, 200, response({ vendors }));
 			}
 			if (req.method === "GET" && path === "/overview") {
-				const list = filterEvents(url.searchParams);
+				const list = filterEvents(url.searchParams, visible);
 				const timezone = url.searchParams.get("tz") || settings.timezone;
 				const totals = metrics(list);
 				const groupByParam = url.searchParams.get("groupBy") || "";
@@ -2009,14 +2016,14 @@ function createUsageHub(dataDir) {
 				}));
 			}
 			if (req.method === "GET" && path === "/hierarchy") {
-				const list = filterEvents(url.searchParams);
+				const list = filterEvents(url.searchParams, visible);
 				return json(res, 200, response({
 					totals: metrics(list),
 					tree: hierarchy(list, url.searchParams.get("tz") || settings.timezone)
 				}));
 			}
 			if (req.method === "GET" && path === "/timeseries") {
-				const list = filterEvents(url.searchParams);
+				const list = filterEvents(url.searchParams, visible);
 				const bucket = url.searchParams.get("bucket") === "hour" ? "hour" : "date";
 				return json(res, 200, response({
 					bucket,
@@ -2024,7 +2031,7 @@ function createUsageHub(dataDir) {
 				}));
 			}
 			if (req.method === "GET" && path === "/heatmap") {
-				const list = filterEvents(url.searchParams);
+				const list = filterEvents(url.searchParams, visible);
 				const metric = [
 					"calls",
 					"totalTokens",
@@ -2052,7 +2059,7 @@ function createUsageHub(dataDir) {
 			}
 			if (req.method === "GET" && path === "/devices") {
 				const all = Object.values(machines);
-				const list = principal.device ? all.filter((m) => m.id === principal.device) : all;
+				const list = visible ? all.filter((m) => visible.has(m.id)) : all;
 				const countOf = (id) => {
 					let n = 0;
 					for (const c of rollup.values()) if (c.machine === id) n += c.calls;
@@ -2100,7 +2107,8 @@ function createUsageHub(dataDir) {
 	return {
 		handle,
 		registerDevice,
-		machineList: () => Object.values(machines).map((m) => {
+		machinesOwnedBy,
+		machineList: (owner) => Object.values(machines).filter((m) => !owner || m.owner === owner).map((m) => {
 			let n = 0;
 			for (const c of rollup.values()) if (c.machine === m.id) n += c.calls;
 			return {
@@ -2599,12 +2607,15 @@ async function handleApi(req, res) {
 		return ok(res);
 	}
 	if (method === "GET" && path === "/state") {
+		const visible = isAdmin ? null : usageHub.machinesOwnedBy(session.username);
+		const seeServerGit = session.role === "admin";
+		const mine = visible ? store.all().filter((p) => seeServerGit && p.origin === "git" || p.machines.some((m) => visible.has(m))) : store.all();
 		const want = String(url.searchParams.get("machine") ?? "").trim();
-		const projects = want ? store.all().filter((p) => p.machines.includes(want)) : store.all();
+		const projects = want ? mine.filter((p) => p.machines.includes(want)) : mine;
 		return ok(res, {
 			projects,
 			meta: store.meta(),
-			machines: usageHub.machineList()
+			machines: usageHub.machineList(isAdmin ? void 0 : session.username)
 		});
 	}
 	if (method === "GET" && path === "/pulls") {
