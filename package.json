@@ -12,6 +12,6 @@
     "build": "node scripts/build.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "start": "node dist/server.js",
-    "dev": "node --watch dist/server.js"
+    "dev": "node scripts/dev.mjs"
   }
 }
