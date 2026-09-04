@@ -1,5 +1,5 @@
 import { createServer } from "node:http";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { createHash, randomBytes, scryptSync, timingSafeEqual } from "node:crypto";
 //#region server/config.ts
@@ -913,6 +913,10 @@ function createGithubProvider(token, apiBase) {
 	};
 }
 const VERSION = 1;
+/** rollup 单元格结构版本：改了单元格字段就 +1，旧检查点自动作废重建。 */
+const ROLLUP_VERSION = 1;
+const CHECKPOINT_DEBOUNCE_MS = 3e4;
+const SCAN_CHUNK_BYTES = 4 << 20;
 const DAY = 864e5;
 const DEFAULT_SETTINGS = {
 	timezone: "Asia/Shanghai",
@@ -950,28 +954,114 @@ function saveJson(file, value) {
 	writeFileSync(temp, JSON.stringify(value, null, 2), "utf8");
 	renameSync(temp, file);
 }
-function loadEvents(file) {
-	const map = /* @__PURE__ */ new Map();
+/**
+* 逐行读事件文件。offset > 0 时只读尾部增量——配合 rollup 检查点，
+* 重启不必重新解析全部历史。返回真正读到的末尾字节数。
+*/
+function scanEvents(file, offset, onEvent) {
+	let size = 0;
 	try {
-		for (const line of readFileSync(file, "utf8").split("\n")) {
-			if (!line.trim()) continue;
-			try {
-				const event = JSON.parse(line);
-				if (event && typeof event.id === "string") map.set(event.id, event);
-			} catch {}
+		size = statSync(file).size;
+	} catch {
+		return 0;
+	}
+	if (offset >= size) return size;
+	const fd = openSync(file, "r");
+	try {
+		const chunk = Buffer.allocUnsafe(SCAN_CHUNK_BYTES);
+		let carry = "";
+		let pos = Math.max(0, offset);
+		while (pos < size) {
+			const read = readSync(fd, chunk, 0, Math.min(SCAN_CHUNK_BYTES, size - pos), pos);
+			if (read <= 0) break;
+			pos += read;
+			const text = carry + chunk.subarray(0, read).toString("utf8");
+			const cut = text.lastIndexOf("\n");
+			if (cut < 0) {
+				carry = text;
+				continue;
+			}
+			carry = text.slice(cut + 1);
+			for (const line of text.slice(0, cut).split("\n")) {
+				if (!line.trim()) continue;
+				try {
+					const event = JSON.parse(line);
+					if (event && typeof event.id === "string") onEvent(event);
+				} catch {}
+			}
 		}
-	} catch {}
-	return map;
+		if (carry.trim()) try {
+			const event = JSON.parse(carry);
+			if (event && typeof event.id === "string") onEvent(event);
+		} catch {}
+	} finally {
+		closeSync(fd);
+	}
+	return size;
 }
 function appendEvent(file, event) {
 	mkdirSync(dirname(file), { recursive: true });
 	appendFileSync(file, JSON.stringify(event) + "\n", "utf8");
 }
-function compactEvents(file, events) {
+/** 按谓词重写事件文件（删除用）。返回 [保留数, 删除数]。 */
+function rewriteEvents(file, keep) {
 	mkdirSync(dirname(file), { recursive: true });
+	const out = [];
+	let dropped = 0;
+	scanEvents(file, 0, (event) => {
+		if (keep(event)) out.push(JSON.stringify(event));
+		else dropped += 1;
+	});
 	const temp = file + ".tmp";
-	writeFileSync(temp, [...events.values()].map((e) => JSON.stringify(e)).join("\n") + (events.size ? "\n" : ""), "utf8");
+	writeFileSync(temp, out.length ? out.join("\n") + "\n" : "", "utf8");
 	renameSync(temp, file);
+	return [out.length, dropped];
+}
+const CELL_SUM = [
+	"inputTokens",
+	"outputTokens",
+	"cacheReadTokens",
+	"cacheWriteTokens",
+	"reasoningTokens",
+	"totalTokens",
+	"durationMs"
+];
+const CELL_MAX = ["contextPeakTokens", "contextWindowTokens"];
+function foldEvent(rollup, event, timezone) {
+	const { date, hour } = dateParts(event.ts, timezone);
+	const machine = text(event.machine, "unknown") || "unknown";
+	const vendor = text(event.vendor, "unknown") || "unknown";
+	const model = text(event.model, "unknown") || "unknown";
+	const key = `${date}|${hour}|${machine}|${vendor}|${model}`;
+	let cell = rollup.get(key);
+	if (!cell) {
+		cell = {
+			ts: event.ts,
+			machine,
+			vendor,
+			model,
+			calls: 0,
+			errors: 0,
+			ttftCount: 0,
+			speedCount: 0
+		};
+		for (const k of CELL_SUM) cell[k] = 0;
+		for (const k of CELL_MAX) cell[k] = 0;
+		rollup.set(key, cell);
+	}
+	if (event.ts < cell.ts) cell.ts = event.ts;
+	cell.calls += 1;
+	if (statusIsError(event.status)) cell.errors += 1;
+	for (const k of CELL_SUM) cell[k] += safeNumber(event[k]);
+	for (const k of CELL_MAX) cell[k] = Math.max(cell[k], safeNumber(event[k]));
+	if (event.ttftMs !== null && event.ttftMs !== void 0) {
+		cell.ttftMs = safeNumber(cell.ttftMs) + safeNumber(event.ttftMs);
+		cell.ttftCount += 1;
+	}
+	if (event.tokensPerSec !== null && event.tokensPerSec !== void 0) {
+		cell.tokensPerSec = safeNumber(cell.tokensPerSec) + safeNumber(event.tokensPerSec);
+		cell.speedCount += 1;
+	}
 }
 /** 与上游 normalizeExternalEvent 逐字段对齐；机器身份由上报层盖章（machine 字段）。 */
 function normalizeExternalEvent(raw, machine) {
@@ -1240,7 +1330,67 @@ function createUsageHub(dataDir) {
 		m.platform ??= "";
 		m.revokedAt ??= null;
 	}
-	const events = loadEvents(eventsFile);
+	const rollupFile = join(root, "rollup.json");
+	const rollup = /* @__PURE__ */ new Map();
+	const seenIds = /* @__PURE__ */ new Set();
+	let builtBytes = 0;
+	function rebuildRollup() {
+		rollup.clear();
+		seenIds.clear();
+		builtBytes = scanEvents(eventsFile, 0, (event) => {
+			seenIds.add(event.id);
+			foldEvent(rollup, event, settings.timezone);
+		});
+		checkpointNow();
+	}
+	function loadRollup() {
+		const snap = loadJson(rollupFile, null);
+		const usable = snap && snap.version === ROLLUP_VERSION && snap.tz === settings.timezone && Array.isArray(snap.cells) && Array.isArray(snap.ids);
+		let size = 0;
+		try {
+			size = existsSync(eventsFile) ? statSync(eventsFile).size : 0;
+		} catch {
+			size = 0;
+		}
+		if (!usable || Number(snap.builtBytes) > size) {
+			rebuildRollup();
+			return;
+		}
+		for (const [key, cell] of snap.cells) rollup.set(key, cell);
+		for (const id of snap.ids) seenIds.add(id);
+		builtBytes = Number(snap.builtBytes) || 0;
+		builtBytes = scanEvents(eventsFile, builtBytes, (event) => {
+			seenIds.add(event.id);
+			foldEvent(rollup, event, settings.timezone);
+		});
+	}
+	let checkpointTimer = null;
+	function checkpointNow() {
+		if (checkpointTimer) {
+			clearTimeout(checkpointTimer);
+			checkpointTimer = null;
+		}
+		saveJson(rollupFile, {
+			version: ROLLUP_VERSION,
+			tz: settings.timezone,
+			builtBytes,
+			cells: [...rollup],
+			ids: [...seenIds],
+			meta: { updatedAt: now() }
+		});
+	}
+	/** 写检查点是为了下次启动快，不是为了正确性——落后了无非重放尾部，所以合并延后写。 */
+	function checkpointSoon() {
+		if (checkpointTimer) return;
+		checkpointTimer = setTimeout(() => {
+			checkpointTimer = null;
+			try {
+				checkpointNow();
+			} catch {}
+		}, CHECKPOINT_DEBOUNCE_MS);
+		checkpointTimer.unref?.();
+	}
+	loadRollup();
 	const saveCatalog = () => saveJson(stateFile, {
 		version: VERSION,
 		settings,
@@ -1275,8 +1425,9 @@ function createUsageHub(dataDir) {
 		};
 		for (const e of list) {
 			const c = eventCost(e, pricing, settings.timezone);
-			out.calls += 1;
-			out.errors += statusIsError(e.status) ? 1 : 0;
+			const n = e.calls ?? 1;
+			out.calls += n;
+			out.errors += e.errors ?? (statusIsError(e.status) ? 1 : 0);
 			out.inputTokens += safeNumber(e.inputTokens);
 			out.outputTokens += safeNumber(e.outputTokens);
 			out.cacheReadTokens += safeNumber(e.cacheReadTokens);
@@ -1289,15 +1440,15 @@ function createUsageHub(dataDir) {
 			out.costCacheRead += safeNumber(c.cacheRead);
 			out.costCacheWrite += safeNumber(c.cacheWrite);
 			out.costReasoning += safeNumber(c.reasoning);
-			out.pricedCalls += c.known ? 1 : 0;
+			out.pricedCalls += c.known ? n : 0;
 			out.durationMs += safeNumber(e.durationMs);
 			if (e.ttftMs !== null && e.ttftMs !== void 0) {
 				out.ttftMs += safeNumber(e.ttftMs);
-				out.ttftCount += 1;
+				out.ttftCount += e.ttftCount ?? 1;
 			}
 			if (e.tokensPerSec !== null && e.tokensPerSec !== void 0) {
 				out.speed += safeNumber(e.tokensPerSec);
-				out.speedCount += 1;
+				out.speedCount += e.speedCount ?? 1;
 			}
 			out.contextPeakTokens = Math.max(out.contextPeakTokens, safeNumber(e.contextPeakTokens));
 			out.contextWindowTokens = Math.max(out.contextWindowTokens, safeNumber(e.contextWindowTokens));
@@ -1374,13 +1525,42 @@ function createUsageHub(dataDir) {
 		};
 		return build(list, 0);
 	}
+	/**
+	* 聚合查询的数据源：默认吃 rollup 单元格，和事件总量脱钩。
+	* 只有当请求的时区和 rollup 建桶时区不同（前端固定北京时间，基本不会发生），
+	* 才退回逐条扫原始事件——慢，但结果对。
+	*/
 	const filterEvents = (query) => {
 		const from = query.get("from") ? Date.parse(String(query.get("from"))) : 0;
 		const to = query.get("to") ? Date.parse(String(query.get("to"))) + DAY : Date.now() + DAY;
 		const machine = query.get("machine") || query.get("workspaceId") || "";
 		const vendor = query.get("vendor") || "";
 		const model = query.get("model") || "";
-		return [...events.values()].filter((e) => e.ts >= from && e.ts < to).filter((e) => (!machine || (e.machine || "unknown") === machine) && (!vendor || e.vendor === vendor) && (!model || e.model === model));
+		const tz = query.get("tz") || settings.timezone;
+		const hit = (e) => e.ts >= from && e.ts < to && (!machine || (e.machine || "unknown") === machine) && (!vendor || e.vendor === vendor) && (!model || e.model === model);
+		if (tz === settings.timezone) {
+			const out = [];
+			for (const cell of rollup.values()) if (hit(cell)) out.push(cell);
+			return out;
+		}
+		const out = [];
+		scanEvents(eventsFile, 0, (event) => {
+			if (hit(event)) out.push(event);
+		});
+		return out;
+	};
+	/** 导出/下钻要的是逐条原始事件，不是预聚合单元格——始终流式读磁盘。 */
+	const filterRawEvents = (query) => {
+		const from = query.get("from") ? Date.parse(String(query.get("from"))) : 0;
+		const to = query.get("to") ? Date.parse(String(query.get("to"))) + DAY : Date.now() + DAY;
+		const machine = query.get("machine") || query.get("workspaceId") || "";
+		const vendor = query.get("vendor") || "";
+		const model = query.get("model") || "";
+		const out = [];
+		scanEvents(eventsFile, 0, (e) => {
+			if (e.ts >= from && e.ts < to && (!machine || (e.machine || "unknown") === machine) && (!vendor || e.vendor === vendor) && (!model || e.model === model)) out.push(e);
+		});
+		return out;
 	};
 	function csv(list, timezone) {
 		const header = [
@@ -1493,9 +1673,13 @@ function createUsageHub(dataDir) {
 		};
 	}
 	function addEvent(event) {
-		const previous = events.get(event.id);
-		events.set(event.id, event);
-		if (!previous || JSON.stringify(previous) !== JSON.stringify(event)) appendEvent(eventsFile, event);
+		seenIds.add(event.id);
+		appendEvent(eventsFile, event);
+		foldEvent(rollup, event, settings.timezone);
+		try {
+			builtBytes = statSync(eventsFile).size;
+		} catch {}
+		checkpointSoon();
 	}
 	function json(res, status, data) {
 		res.writeHead(status, {
@@ -1553,8 +1737,9 @@ function createUsageHub(dataDir) {
 					status: "ok",
 					collecting: false,
 					hub: true,
-					events: events.size,
+					events: seenIds.size,
 					machines: Object.keys(machines).length,
+					cells: rollup.size,
 					pricing: pricing.length,
 					storage: { directory: root }
 				}));
@@ -1582,7 +1767,7 @@ function createUsageHub(dataDir) {
 						rejected += 1;
 						continue;
 					}
-					if (events.has(event.id)) {
+					if (seenIds.has(event.id)) {
 						duplicated += 1;
 						continue;
 					}
@@ -1598,7 +1783,7 @@ function createUsageHub(dataDir) {
 					duplicated,
 					rejected,
 					machine,
-					total: events.size
+					total: seenIds.size
 				}));
 			}
 			if (req.method === "DELETE" && path === "/ingest") {
@@ -1608,13 +1793,11 @@ function createUsageHub(dataDir) {
 				const source = text(body.source).trim();
 				const machine = text(body.machine).trim();
 				if (!ids && !source && !machine) return json(res, 400, errorResponse("需要 ids / source / machine"));
-				const before = events.size;
-				for (const [id, event] of [...events]) if (ids && ids.has(id) || source && event.source === source || machine && event.machine === machine) events.delete(id);
-				const removed = before - events.size;
-				if (removed) compactEvents(eventsFile, events);
+				const [, removed] = rewriteEvents(eventsFile, (event) => !(ids && ids.has(event.id) || source && event.source === source || machine && event.machine === machine));
+				if (removed) rebuildRollup();
 				return json(res, 200, response({
 					removed,
-					total: events.size
+					total: seenIds.size
 				}));
 			}
 			if (req.method === "GET" && path === "/settings") return json(res, 200, response(settings));
@@ -1686,14 +1869,14 @@ function createUsageHub(dataDir) {
 					});
 					return byVendor.get(id);
 				};
-				for (const raw of events.values()) {
+				for (const raw of rollup.values()) {
 					const v = touch(text(raw.vendor, "unknown"));
 					if (!v.baseURL && WELL_KNOWN_HOSTS[v.id]) {
 						v.baseURL = WELL_KNOWN_HOSTS[v.id];
 						v.host = hostOf(v.baseURL);
 						v.inferred = true;
 					}
-					v.calls += 1;
+					v.calls += raw.calls;
 					const ts = text(raw.ts) || null;
 					if (ts && (!v.lastSeen || ts > v.lastSeen)) v.lastSeen = ts;
 					if (ts && (!v.firstSeen || ts < v.firstSeen)) v.firstSeen = ts;
@@ -1766,7 +1949,7 @@ function createUsageHub(dataDir) {
 				}));
 			}
 			if (req.method === "GET" && path === "/export.csv") {
-				const body = csv(filterEvents(url.searchParams), url.searchParams.get("tz") || settings.timezone);
+				const body = csv(filterRawEvents(url.searchParams), url.searchParams.get("tz") || settings.timezone);
 				res.writeHead(200, {
 					"content-type": "text/csv; charset=utf-8",
 					"content-disposition": "attachment; filename=\"usage-hub.csv\""
@@ -1779,7 +1962,7 @@ function createUsageHub(dataDir) {
 				const list = principal.device ? all.filter((m) => m.id === principal.device) : all;
 				const countOf = (id) => {
 					let n = 0;
-					for (const e of events.values()) if (e.machine === id) n += 1;
+					for (const c of rollup.values()) if (c.machine === id) n += c.calls;
 					return n;
 				};
 				return json(res, 200, response({
@@ -1824,13 +2007,17 @@ function createUsageHub(dataDir) {
 	return {
 		handle,
 		registerDevice,
-		machineList: () => Object.values(machines).map((m) => ({
-			id: m.id,
-			title: m.title,
-			lastSeenAt: m.lastSeenAt,
-			events: [...events.values()].filter((e) => e.machine === m.id).length
-		})),
-		eventsCount: () => events.size
+		machineList: () => Object.values(machines).map((m) => {
+			let n = 0;
+			for (const c of rollup.values()) if (c.machine === m.id) n += c.calls;
+			return {
+				id: m.id,
+				title: m.title,
+				lastSeenAt: m.lastSeenAt,
+				events: n
+			};
+		}),
+		eventsCount: () => seenIds.size
 	};
 }
 //#endregion

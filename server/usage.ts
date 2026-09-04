@@ -11,11 +11,15 @@
  *  - 事件不带钱：定价表唯一存放于此，成本一律按事件时刻×当时单价计算
  */
 import { createHash } from 'node:crypto'
-import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, renameSync, statSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 
 export const USAGE_API = '/usage-analytics'
 const VERSION = 1
+/** rollup 单元格结构版本：改了单元格字段就 +1，旧检查点自动作废重建。 */
+const ROLLUP_VERSION = 1
+const CHECKPOINT_DEBOUNCE_MS = 30_000
+const SCAN_CHUNK_BYTES = 4 << 20
 const DAY = 86_400_000
 const DEFAULT_SETTINGS = {
   timezone: 'Asia/Shanghai',
@@ -42,28 +46,93 @@ function saveJson(file: string, value: unknown): void {
   writeFileSync(temp, JSON.stringify(value, null, 2), 'utf8')
   renameSync(temp, file)
 }
-function loadEvents(file: string): Map<string, any> {
-  const map = new Map()
+/**
+ * 逐行读事件文件。offset > 0 时只读尾部增量——配合 rollup 检查点，
+ * 重启不必重新解析全部历史。返回真正读到的末尾字节数。
+ */
+function scanEvents(file: string, offset: number, onEvent: (event: any) => void): number {
+  let size = 0
+  try { size = statSync(file).size } catch { return 0 }
+  if (offset >= size) return size
+  // 分块读 + 行缓冲：百万级事件文件也不会把整个文件变成一个巨型字符串
+  const fd = openSync(file, 'r')
   try {
-    for (const line of readFileSync(file, 'utf8').split('\n')) {
-      if (!line.trim()) continue
+    const chunk = Buffer.allocUnsafe(SCAN_CHUNK_BYTES)
+    let carry = ''
+    let pos = Math.max(0, offset)
+    while (pos < size) {
+      const read = readSync(fd, chunk, 0, Math.min(SCAN_CHUNK_BYTES, size - pos), pos)
+      if (read <= 0) break
+      pos += read
+      // 末尾可能切在多字节字符中间，交给下一块拼——所以按「最后一个换行」切分
+      const text = carry + chunk.subarray(0, read).toString('utf8')
+      const cut = text.lastIndexOf('\n')
+      if (cut < 0) { carry = text; continue }
+      carry = text.slice(cut + 1)
+      for (const line of text.slice(0, cut).split('\n')) {
+        if (!line.trim()) continue
+        try {
+          const event = JSON.parse(line)
+          if (event && typeof event.id === 'string') onEvent(event)
+        } catch { /* 单行损坏跳过 */ }
+      }
+    }
+    if (carry.trim()) {
       try {
-        const event = JSON.parse(line)
-        if (event && typeof event.id === 'string') map.set(event.id, event)
+        const event = JSON.parse(carry)
+        if (event && typeof event.id === 'string') onEvent(event)
       } catch { /* 单行损坏跳过 */ }
     }
-  } catch { /* 首次运行 */ }
-  return map
+  } finally { closeSync(fd) }
+  return size
 }
+
 function appendEvent(file: string, event: unknown): void {
   mkdirSync(dirname(file), { recursive: true })
   appendFileSync(file, JSON.stringify(event) + '\n', 'utf8')
 }
-function compactEvents(file: string, events: Map<string, any>): void {
+
+/** 按谓词重写事件文件（删除用）。返回 [保留数, 删除数]。 */
+function rewriteEvents(file: string, keep: (event: any) => boolean): [number, number] {
   mkdirSync(dirname(file), { recursive: true })
+  const out: string[] = []
+  let dropped = 0
+  scanEvents(file, 0, (event) => { if (keep(event)) out.push(JSON.stringify(event)); else dropped += 1 })
   const temp = file + '.tmp'
-  writeFileSync(temp, [...events.values()].map((e) => JSON.stringify(e)).join('\n') + (events.size ? '\n' : ''), 'utf8')
+  writeFileSync(temp, out.length ? out.join('\n') + '\n' : '', 'utf8')
   renameSync(temp, file)
+  return [out.length, dropped]
+}
+
+// ── 预聚合（rollup）──
+// 单元格 = (本地日, 时, 机器, 供应商, 模型)，把该桶内所有事件的指标预先加好。
+// 关键点：单元格长得像一条「已经加过的事件」，所以 valueFor / aggregateRows /
+// hierarchy / timeseries / heatmap 全部照原样跑，不需要第二套聚合实现。
+// 成本不入库——按单元格时刻现算，改定价立刻反映到历史。
+const CELL_SUM = ['inputTokens', 'outputTokens', 'cacheReadTokens', 'cacheWriteTokens', 'reasoningTokens', 'totalTokens', 'durationMs'] as const
+const CELL_MAX = ['contextPeakTokens', 'contextWindowTokens'] as const
+
+function foldEvent(rollup: Map<string, any>, event: any, timezone: string): void {
+  const { date, hour } = dateParts(event.ts, timezone)
+  const machine = text(event.machine, 'unknown') || 'unknown'
+  const vendor = text(event.vendor, 'unknown') || 'unknown'
+  const model = text(event.model, 'unknown') || 'unknown'
+  const key = `${date}|${hour}|${machine}|${vendor}|${model}`
+  let cell = rollup.get(key)
+  if (!cell) {
+    cell = { ts: event.ts, machine, vendor, model, calls: 0, errors: 0, ttftCount: 0, speedCount: 0 }
+    for (const k of CELL_SUM) cell[k] = 0
+    for (const k of CELL_MAX) cell[k] = 0
+    rollup.set(key, cell)
+  }
+  // 桶内取最早的 ts：定价按事件时刻查，同桶同一 (供应商,模型)，档位一致
+  if (event.ts < cell.ts) cell.ts = event.ts
+  cell.calls += 1
+  if (statusIsError(event.status)) cell.errors += 1
+  for (const k of CELL_SUM) cell[k] += safeNumber(event[k])
+  for (const k of CELL_MAX) cell[k] = Math.max(cell[k], safeNumber(event[k]))
+  if (event.ttftMs !== null && event.ttftMs !== undefined) { cell.ttftMs = safeNumber(cell.ttftMs) + safeNumber(event.ttftMs); cell.ttftCount += 1 }
+  if (event.tokensPerSec !== null && event.tokensPerSec !== undefined) { cell.tokensPerSec = safeNumber(cell.tokensPerSec) + safeNumber(event.tokensPerSec); cell.speedCount += 1 }
 }
 
 /** 与上游 normalizeExternalEvent 逐字段对齐；机器身份由上报层盖章（machine 字段）。 */
@@ -316,7 +385,54 @@ export function createUsageHub(dataDir: string): UsageHub {
     // 老档补齐字段，避免下面到处判 undefined
     m.owner ??= ''; m.hostname ??= ''; m.platform ??= ''; m.revokedAt ??= null
   }
-  const events = loadEvents(eventsFile)
+  const rollupFile = join(root, 'rollup.json')
+
+  // 内存里只留两样：去重用的 id 集合，和预聚合单元格。原始事件不常驻——
+  // 需要逐条（导出）时再从磁盘流式读。
+  const rollup = new Map<string, any>()
+  const seenIds = new Set<string>()
+  let builtBytes = 0
+
+  function rebuildRollup(): void {
+    rollup.clear(); seenIds.clear()
+    builtBytes = scanEvents(eventsFile, 0, (event) => {
+      seenIds.add(event.id)
+      foldEvent(rollup, event, settings.timezone)
+    })
+    checkpointNow()
+  }
+
+  function loadRollup(): void {
+    const snap = loadJson(rollupFile, null)
+    const usable = snap && snap.version === ROLLUP_VERSION && snap.tz === settings.timezone
+      && Array.isArray(snap.cells) && Array.isArray(snap.ids)
+    let size = 0
+    try { size = existsSync(eventsFile) ? statSync(eventsFile).size : 0 } catch { size = 0 }
+    // 检查点比事件文件还「新」= 文件被压缩或换过，快照作废
+    if (!usable || Number(snap.builtBytes) > size) { rebuildRollup(); return }
+    for (const [key, cell] of snap.cells) rollup.set(key, cell)
+    for (const id of snap.ids) seenIds.add(id)
+    builtBytes = Number(snap.builtBytes) || 0
+    // 只补检查点之后的增量
+    builtBytes = scanEvents(eventsFile, builtBytes, (event) => {
+      seenIds.add(event.id)
+      foldEvent(rollup, event, settings.timezone)
+    })
+  }
+
+  let checkpointTimer: NodeJS.Timeout | null = null
+  function checkpointNow(): void {
+    if (checkpointTimer) { clearTimeout(checkpointTimer); checkpointTimer = null }
+    saveJson(rollupFile, { version: ROLLUP_VERSION, tz: settings.timezone, builtBytes, cells: [...rollup], ids: [...seenIds], meta: { updatedAt: now() } })
+  }
+  /** 写检查点是为了下次启动快，不是为了正确性——落后了无非重放尾部，所以合并延后写。 */
+  function checkpointSoon(): void {
+    if (checkpointTimer) return
+    checkpointTimer = setTimeout(() => { checkpointTimer = null; try { checkpointNow() } catch { /* 下次再说 */ } }, CHECKPOINT_DEBOUNCE_MS)
+    checkpointTimer.unref?.()
+  }
+
+  loadRollup()
 
   const saveCatalog = () => saveJson(stateFile, { version: VERSION, settings, pricing, machines, meta: { updatedAt: now() } })
 
@@ -325,12 +441,14 @@ export function createUsageHub(dataDir: string): UsageHub {
   const metrics = (list: any[]): any => {
     const out: any = { calls: 0, errors: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, reasoningTokens: 0, totalTokens: 0, cost: 0, costInput: 0, costOutput: 0, costCacheRead: 0, costCacheWrite: 0, costReasoning: 0, pricedCalls: 0, durationMs: 0, ttftMs: 0, ttftCount: 0, speed: 0, speedCount: 0, contextPeakTokens: 0, contextWindowTokens: 0 }
     for (const e of list) {
-      const c = eventCost(e, pricing, settings.timezone)
-      out.calls += 1; out.errors += statusIsError(e.status) ? 1 : 0
+      const c = eventCost(e, pricing, settings.timezone) // 单元格里 token 已是总和，直接乘单价即为该批总成本
+      // e 可能是一条原始事件，也可能是一个 rollup 单元格（预先加好的一批事件）
+      const n = e.calls ?? 1
+      out.calls += n; out.errors += e.errors ?? (statusIsError(e.status) ? 1 : 0)
       out.inputTokens += safeNumber(e.inputTokens); out.outputTokens += safeNumber(e.outputTokens); out.cacheReadTokens += safeNumber(e.cacheReadTokens); out.cacheWriteTokens += safeNumber(e.cacheWriteTokens); out.reasoningTokens += safeNumber(e.reasoningTokens); out.totalTokens += safeNumber(e.totalTokens)
-      out.cost += c.total; out.costInput += safeNumber(c.input); out.costOutput += safeNumber(c.output); out.costCacheRead += safeNumber(c.cacheRead); out.costCacheWrite += safeNumber(c.cacheWrite); out.costReasoning += safeNumber(c.reasoning); out.pricedCalls += c.known ? 1 : 0; out.durationMs += safeNumber(e.durationMs)
-      if (e.ttftMs !== null && e.ttftMs !== undefined) { out.ttftMs += safeNumber(e.ttftMs); out.ttftCount += 1 }
-      if (e.tokensPerSec !== null && e.tokensPerSec !== undefined) { out.speed += safeNumber(e.tokensPerSec); out.speedCount += 1 }
+      out.cost += c.total; out.costInput += safeNumber(c.input); out.costOutput += safeNumber(c.output); out.costCacheRead += safeNumber(c.cacheRead); out.costCacheWrite += safeNumber(c.cacheWrite); out.costReasoning += safeNumber(c.reasoning); out.pricedCalls += c.known ? n : 0; out.durationMs += safeNumber(e.durationMs)
+      if (e.ttftMs !== null && e.ttftMs !== undefined) { out.ttftMs += safeNumber(e.ttftMs); out.ttftCount += e.ttftCount ?? 1 }
+      if (e.tokensPerSec !== null && e.tokensPerSec !== undefined) { out.speed += safeNumber(e.tokensPerSec); out.speedCount += e.speedCount ?? 1 }
       out.contextPeakTokens = Math.max(out.contextPeakTokens, safeNumber(e.contextPeakTokens)); out.contextWindowTokens = Math.max(out.contextWindowTokens, safeNumber(e.contextWindowTokens))
     }
     return { ...out, errorRate: out.calls ? out.errors / out.calls : 0, avgTtftMs: out.ttftCount ? out.ttftMs / out.ttftCount : null, avgTokensPerSec: out.speedCount ? out.speed / out.speedCount : null, costKnown: out.calls > 0 && out.pricedCalls === out.calls }
@@ -379,14 +497,45 @@ export function createUsageHub(dataDir: string): UsageHub {
     }
     return build(list, 0)
   }
+  /**
+   * 聚合查询的数据源：默认吃 rollup 单元格，和事件总量脱钩。
+   * 只有当请求的时区和 rollup 建桶时区不同（前端固定北京时间，基本不会发生），
+   * 才退回逐条扫原始事件——慢，但结果对。
+   */
   const filterEvents = (query: URLSearchParams): any[] => {
     const from = query.get('from') ? Date.parse(String(query.get('from'))) : 0
     const to = query.get('to') ? Date.parse(String(query.get('to'))) + DAY : Date.now() + DAY
     const machine = query.get('machine') || query.get('workspaceId') || ''
     const vendor = query.get('vendor') || ''
     const model = query.get('model') || ''
-    return [...events.values()].filter((e) => e.ts >= from && e.ts < to)
-      .filter((e) => (!machine || (e.machine || 'unknown') === machine) && (!vendor || e.vendor === vendor) && (!model || e.model === model))
+    const tz = query.get('tz') || settings.timezone
+    const hit = (e: any) => e.ts >= from && e.ts < to
+      && (!machine || (e.machine || 'unknown') === machine)
+      && (!vendor || e.vendor === vendor) && (!model || e.model === model)
+    if (tz === settings.timezone) {
+      const out: any[] = []
+      for (const cell of rollup.values()) if (hit(cell)) out.push(cell)
+      return out
+    }
+    const out: any[] = []
+    scanEvents(eventsFile, 0, (event) => { if (hit(event)) out.push(event) })
+    return out
+  }
+
+  /** 导出/下钻要的是逐条原始事件，不是预聚合单元格——始终流式读磁盘。 */
+  const filterRawEvents = (query: URLSearchParams): any[] => {
+    const from = query.get('from') ? Date.parse(String(query.get('from'))) : 0
+    const to = query.get('to') ? Date.parse(String(query.get('to'))) + DAY : Date.now() + DAY
+    const machine = query.get('machine') || query.get('workspaceId') || ''
+    const vendor = query.get('vendor') || ''
+    const model = query.get('model') || ''
+    const out: any[] = []
+    scanEvents(eventsFile, 0, (e) => {
+      if (e.ts >= from && e.ts < to
+        && (!machine || (e.machine || 'unknown') === machine)
+        && (!vendor || e.vendor === vendor) && (!model || e.model === model)) out.push(e)
+    })
+    return out
   }
   function csv(list: any[], timezone?: string): string {
     const header = ['date', 'hour', 'machine', 'vendor', 'model', 'status', 'calls', 'inputTokens', 'outputTokens', 'cacheReadTokens', 'cacheWriteTokens', 'reasoningTokens', 'totalTokens', 'estimatedCost', 'currency', 'durationMs', 'ttftMs', 'tokensPerSec', 'contextPeakTokens', 'contextWindowTokens']
@@ -438,9 +587,11 @@ export function createUsageHub(dataDir: string): UsageHub {
   }
 
   function addEvent(event: any): void {
-    const previous = events.get(event.id)
-    events.set(event.id, event)
-    if (!previous || JSON.stringify(previous) !== JSON.stringify(event)) appendEvent(eventsFile, event)
+    seenIds.add(event.id)
+    appendEvent(eventsFile, event)
+    foldEvent(rollup, event, settings.timezone)
+    try { builtBytes = statSync(eventsFile).size } catch { /* 下次检查点会纠正 */ }
+    checkpointSoon()
   }
 
   function json(res: any, status: number, data: unknown): void {
@@ -470,7 +621,7 @@ export function createUsageHub(dataDir: string): UsageHub {
       // 探活：未登录只回状态，登录后才给家底。监控探针不需要凭证。
       if (req.method === 'GET' && path === '/health') {
         if (!principal) return json(res, 200, response({ status: 'ok' }))
-        return json(res, 200, response({ status: 'ok', collecting: false, hub: true, events: events.size, machines: Object.keys(machines).length, pricing: pricing.length, storage: { directory: root } }))
+        return json(res, 200, response({ status: 'ok', collecting: false, hub: true, events: seenIds.size, machines: Object.keys(machines).length, cells: rollup.size, pricing: pricing.length, storage: { directory: root } }))
       }
 
       // 除探活外，一律要有身份：面板会话或设备会话。读接口不再裸奔。
@@ -495,12 +646,12 @@ export function createUsageHub(dataDir: string): UsageHub {
         for (const raw of list) {
           const event = normalizeExternalEvent(raw, machine)
           if (!event) { rejected += 1; continue }
-          if (events.has(event.id)) { duplicated += 1; continue }  // 幂等：重传不会重复计账
+          if (seenIds.has(event.id)) { duplicated += 1; continue }  // 幂等：重传不会重复计账
           addEvent(event)
           accepted += 1
         }
         if (accepted > 0) { touchMachine(machine); saveCatalog() }
-        return json(res, 200, response({ accepted, duplicated, rejected, machine, total: events.size }))
+        return json(res, 200, response({ accepted, duplicated, rejected, machine, total: seenIds.size }))
       }
       if (req.method === 'DELETE' && path === '/ingest') {
         if (!isAdmin) return json(res, 403, errorResponse('仅管理员可撤回', 'FORBIDDEN'))
@@ -509,13 +660,11 @@ export function createUsageHub(dataDir: string): UsageHub {
         const source = text(body.source).trim()
         const machine = text(body.machine).trim()
         if (!ids && !source && !machine) return json(res, 400, errorResponse('需要 ids / source / machine'))
-        const before = events.size
-        for (const [id, event] of [...events]) {
-          if ((ids && ids.has(id)) || (source && event.source === source) || (machine && event.machine === machine)) events.delete(id)
-        }
-        const removed = before - events.size
-        if (removed) compactEvents(eventsFile, events)
-        return json(res, 200, response({ removed, total: events.size }))
+        const [, removed] = rewriteEvents(eventsFile, (event) =>
+          !((ids && ids.has(event.id)) || (source && event.source === source) || (machine && event.machine === machine)))
+        // 单元格只能加不能减，撤回一律全量重建。这是低频操作，慢一点没关系。
+        if (removed) rebuildRollup()
+        return json(res, 200, response({ removed, total: seenIds.size }))
       }
 
       if (req.method === 'GET' && path === '/settings') return json(res, 200, response(settings))
@@ -567,10 +716,10 @@ export function createUsageHub(dataDir: string): UsageHub {
           if (!byVendor.has(id)) byVendor.set(id, { id, displayName: id, baseURL: '', host: '', api: '', apiKeyEnv: '', configured: false, inferred: false, calls: 0, firstSeen: null, lastSeen: null, models: new Map() })
           return byVendor.get(id)
         }
-        for (const raw of events.values()) {
+        for (const raw of rollup.values()) {
           const v = touch(text(raw.vendor, 'unknown'))
           if (!v.baseURL && WELL_KNOWN_HOSTS[v.id]) { v.baseURL = WELL_KNOWN_HOSTS[v.id]; v.host = hostOf(v.baseURL); v.inferred = true }
-          v.calls += 1
+          v.calls += raw.calls
           const ts = text(raw.ts) || null
           if (ts && (!v.lastSeen || ts > v.lastSeen)) v.lastSeen = ts
           if (ts && (!v.firstSeen || ts < v.firstSeen)) v.firstSeen = ts
@@ -612,7 +761,7 @@ export function createUsageHub(dataDir: string): UsageHub {
         return json(res, 200, response({ metric, days: rows }))
       }
       if (req.method === 'GET' && path === '/export.csv') {
-        const list = filterEvents(url.searchParams)
+        const list = filterRawEvents(url.searchParams)
         const body = csv(list, url.searchParams.get('tz') || settings.timezone)
         res.writeHead(200, { 'content-type': 'text/csv; charset=utf-8', 'content-disposition': 'attachment; filename="usage-hub.csv"' })
         res.end(body)
@@ -623,7 +772,7 @@ export function createUsageHub(dataDir: string): UsageHub {
         // 设备会话只看得到自己；面板会话看全部
         const all = Object.values(machines)
         const list = principal.device ? all.filter((m) => m.id === principal.device) : all
-        const countOf = (id: string) => { let n = 0; for (const e of events.values()) if (e.machine === id) n += 1; return n }
+        const countOf = (id: string) => { let n = 0; for (const c of rollup.values()) if (c.machine === id) n += c.calls; return n }
         return json(res, 200, response({
           allowNewDevices: settings.allowNewDevices !== false,
           devices: list
@@ -666,7 +815,10 @@ export function createUsageHub(dataDir: string): UsageHub {
   return {
     handle,
     registerDevice,
-    machineList: () => Object.values(machines).map((m) => ({ id: m.id, title: m.title, lastSeenAt: m.lastSeenAt, events: [...events.values()].filter((e) => e.machine === m.id).length })),
-    eventsCount: () => events.size,
+    machineList: () => Object.values(machines).map((m) => {
+      let n = 0; for (const c of rollup.values()) if (c.machine === m.id) n += c.calls
+      return { id: m.id, title: m.title, lastSeenAt: m.lastSeenAt, events: n }
+    }),
+    eventsCount: () => seenIds.size,
   }
 }
