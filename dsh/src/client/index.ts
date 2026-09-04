@@ -248,7 +248,7 @@ function ensureStyles(): void {
       background-position: calc(100% - 16px) 52%, calc(100% - 11px) 52%;
       background-size: 5px 5px, 5px 5px;
       background-repeat: no-repeat;
-      cursor: pointer; outline: none; max-width: 190px;
+      cursor: pointer; outline: none; max-width: 260px;
       text-overflow: ellipsis; white-space: nowrap;
       box-shadow: 0 2px 8px rgba(0, 0, 0, 0.25), inset 0 1px 0 rgba(255, 255, 255, 0.1);
       transition: all 0.2s cubic-bezier(0.16, 1, 0.3, 1);
@@ -1927,11 +1927,7 @@ function buildOverlay(close: () => void): HTMLElement {
     </div>
     <div style="display:flex; align-items:center; gap:12px;">
       <span class="dsh-ph-scope">
-        <select class="dsh-ph-sel" id="sel-src" title="看本机的库还是中枢汇总库">
-          <option value="local">📍 本机</option>
-          <option value="hub">☁ 服务器</option>
-        </select>
-        <select class="dsh-ph-sel" id="sel-machine" style="display:none;" title="按设备筛选"><option value="">🖧 全部设备</option></select>
+        <select class="dsh-ph-sel" id="sel-scope" title="看哪份数据"><option value="local">📍 本机</option></select>
       </span>
       <button class="dsh-ph-btn dsh-ph-btn-primary" id="btn-new"><span>＋</span> 签署立项</button>
       <button class="dsh-ph-btn" id="btn-archive"><span>↻</span> 同步最新进展</button>
@@ -1973,31 +1969,34 @@ function buildOverlay(close: () => void): HTMLElement {
     }
   })
 
-  const selSrc = nav.querySelector('#sel-src') as HTMLSelectElement
-  const selMachine = nav.querySelector('#sel-machine') as HTMLSelectElement
+  const selScope = nav.querySelector('#sel-scope') as HTMLSelectElement
   const btnNew = nav.querySelector('#btn-new') as HTMLButtonElement
   function syncSourceUi(): void {
     const hub = uaSource === 'hub'
-    selSrc.value = uaSource
-    selMachine.style.display = hub ? '' : 'none'
     // 远端卷宗是别处推上来的，这里只读——立项/归档都只对本机有意义
     btnNew.disabled = hub
     btnArchive.disabled = hub
     root.classList.toggle('dsh-ph-readonly', hub)
   }
-  /** 按服务端返回的设备表重建下拉。未归机那批单列一档，不然它们没地方显示。 */
+  /**
+   * 「视野」是一个下拉，不是两个：本机、服务器全部设备、服务器某台、未归机，
+   * 平铺成一列选项。值形如 'local' / 'hub:' / 'hub:<设备码>'。
+   */
   function fillMachineOptions(): void {
     // 用量事件一律带设备码，没有「未归机」这回事；那一档只在项目视图给。
     const withUnmachined = !activeTab.startsWith('ua-') || activeTab === 'ua-projects'
-    selMachine.textContent = ''
-    selMachine.appendChild(new Option('🖧 全部设备', ''))
-    for (const m of uaMachineList) selMachine.appendChild(new Option(`🖥 ${m.title || m.id}`, m.id))
-    if (withUnmachined && uaUnmachined > 0) selMachine.appendChild(new Option(`🌿 服务端 Git · 未归机 ${uaUnmachined}`, UNMACHINED))
-    const valid = uaMachine === ''
-      || (uaMachine === UNMACHINED && withUnmachined)
-      || uaMachineList.some((m) => m.id === uaMachine)
-    if (!valid) uaMachine = ''
-    selMachine.value = uaMachine
+    selScope.textContent = ''
+    selScope.appendChild(new Option('📍 本机', 'local'))
+    selScope.appendChild(new Option('🌐 服务器 · 全部设备', 'hub:'))
+    for (const m of uaMachineList) selScope.appendChild(new Option(`💻 服务器 · ${m.title || m.id}`, `hub:${m.id}`))
+    if (withUnmachined && uaUnmachined > 0) {
+      selScope.appendChild(new Option(`🌿 服务器 · 未归机 ${uaUnmachined}`, `hub:${UNMACHINED}`))
+    }
+    // 当前选中的档可能已经不存在了（机器吊销、未归机清零），退回上一层而不是留个空值
+    if (uaSource === 'hub' && uaMachine === UNMACHINED && !withUnmachined) uaMachine = ''
+    if (uaSource === 'hub' && uaMachine && uaMachine !== UNMACHINED
+      && !uaMachineList.some((m) => m.id === uaMachine)) uaMachine = ''
+    selScope.value = uaSource === 'hub' ? `hub:${uaMachine}` : 'local'
   }
   /** 从服务端要一次设备表 + 未归机计数，填好顶栏下拉。只在服务器视角下有意义。 */
   async function loadScope(): Promise<void> {
@@ -2010,17 +2009,16 @@ function buildOverlay(close: () => void): HTMLElement {
     } catch { uaUnmachined = 0 }
     fillMachineOptions()
   }
-  selSrc.onchange = () => {
-    uaSource = selSrc.value === 'hub' ? 'hub' : 'local'
-    uaMachine = ''
+  selScope.onchange = () => {
+    const v = selScope.value
+    const wasLocal = uaSource === 'local'
+    uaSource = v.startsWith('hub') ? 'hub' : 'local'
+    uaMachine = uaSource === 'hub' ? v.slice(4) : ''
     detailId = null
     syncSourceUi()
-    void loadScope().then(() => refresh())
-  }
-  selMachine.onchange = () => {
-    uaMachine = selMachine.value
-    detailId = null
-    void refresh()
+    // 头一回切到服务器要先把设备表拉回来，之后换档直接刷数据
+    if (uaSource === 'hub' && wasLocal) void loadScope().then(() => refresh())
+    else void refresh()
   }
 
   nav.querySelector('#btn-new')?.addEventListener('click', () => openCreateModal())
@@ -2861,12 +2859,12 @@ function buildOverlay(close: () => void): HTMLElement {
     if (detailId) {
       renderDetail()
     } else if (activeTab.startsWith('ua-')) {
-      if (uaSource === 'hub') fillMachineOptions()
+      fillMachineOptions()
       renderUsage()
     } else if (activeTab === 'inbox') {
       renderInbox()
     } else {
-      if (uaSource === 'hub') fillMachineOptions()
+      fillMachineOptions()
       renderGrid()
     }
   }

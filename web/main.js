@@ -712,7 +712,7 @@
       </div>
     </div>
     <div style="display:flex; align-items:center; gap:12px;">
-      <select class="dsh-ph-btn" id="sel-machine" title="按设备筛选卷宗"><option value="">🖧 全部设备</option></select>
+      <select class="dsh-ph-btn" id="sel-machine" title="按设备筛选卷宗"><option value="">🌐 全部设备</option></select>
       <button class="dsh-ph-btn dsh-ph-btn-primary" id="btn-new"><span>＋</span> 签署立项</button>
       <button class="dsh-ph-btn" id="btn-archive"><span>↻</span> 同步最新进展</button>
       <button class="dsh-ph-btn dsh-ph-btn-icon dsh-ph-btn-close" id="btn-close" title="按 ESC 退出">✕</button>
@@ -1029,7 +1029,7 @@
         <div style="padding: 28px 0; font-size:13px; color:#8a9fc4; text-align:center; font-family:Georgia,serif;">
           ${e.log.length===0?`尚无编年印记。绑定含 .git 的工作区后点「拉取新提交」，或手工记上一笔。`:`此分栏下暂无印记。`}
         </div>
-      `;else for(let e of[...E].sort((e,t)=>Date.parse(t.at)-Date.parse(e.at)))y.appendChild(M(e));b.appendChild(r)}function F(){b.innerHTML=``;let e={"ua-overview":`🔮 典藏计量司 · 灵蕴总览与层级下钻`,"ua-pricing":`🪙 典藏计量司 · 司库金律与模型定价`,"ua-projects":`🏛️ 典藏计量司 · 工坊司务与工作区消耗`},t=document.createElement(`div`);t.className=`dsh-ph-content-header`,t.innerHTML=`<div class="dsh-ph-view-title">${e[p]||`典藏计量司`}</div>`,b.appendChild(t);let n=document.createElement(`div`);n.className=`dsh-ph-ua`,b.appendChild(n),p===`ua-pricing`?k(n):p===`ua-projects`?A(n):T(n)}function I(){E(),h?P():p.startsWith(`ua-`)?F():p===`inbox`?j():D()}async function L(){try{let e=f?`/state?machine=${encodeURIComponent(f)}`:`/state`,[t,r]=await Promise.all([n(e),n(`/workspaces`)]);c={projects:t.projects??[],unassigned:t.unassigned??[],meta:t.meta??{lastArchiveAt:null}},l=r.workspaces??[],u=t.machines??[],d=Number(t.unmachinedCount??0),S.innerHTML=``,S.appendChild(new Option(`🖧 全部设备`,``));for(let e of u)S.appendChild(new Option(`🖥 ${e.title||e.id}`,e.id));d>0&&S.appendChild(new Option(`🌿 服务端 Git · 未归机 ${d}`,`__unmachined__`));let i=f===``||f===`__unmachined__`&&d>0||u.some(e=>e.id===f);S.value=i?f:f=``,I()}catch(e){b.innerHTML=`
+      `;else for(let e of[...E].sort((e,t)=>Date.parse(t.at)-Date.parse(e.at)))y.appendChild(M(e));b.appendChild(r)}function F(){b.innerHTML=``;let e={"ua-overview":`🔮 典藏计量司 · 灵蕴总览与层级下钻`,"ua-pricing":`🪙 典藏计量司 · 司库金律与模型定价`,"ua-projects":`🏛️ 典藏计量司 · 工坊司务与工作区消耗`},t=document.createElement(`div`);t.className=`dsh-ph-content-header`,t.innerHTML=`<div class="dsh-ph-view-title">${e[p]||`典藏计量司`}</div>`,b.appendChild(t);let n=document.createElement(`div`);n.className=`dsh-ph-ua`,b.appendChild(n),p===`ua-pricing`?k(n):p===`ua-projects`?A(n):T(n)}function I(){E(),h?P():p.startsWith(`ua-`)?F():p===`inbox`?j():D()}async function L(){try{let e=f?`/state?machine=${encodeURIComponent(f)}`:`/state`,[t,r]=await Promise.all([n(e),n(`/workspaces`)]);c={projects:t.projects??[],unassigned:t.unassigned??[],meta:t.meta??{lastArchiveAt:null}},l=r.workspaces??[],u=t.machines??[],d=Number(t.unmachinedCount??0),S.innerHTML=``,S.appendChild(new Option(`🌐 全部设备`,``));for(let e of u)S.appendChild(new Option(`💻 ${e.title||e.id}`,e.id));d>0&&S.appendChild(new Option(`🌿 服务端 Git · 未归机 ${d}`,`__unmachined__`));let i=f===``||f===`__unmachined__`&&d>0||u.some(e=>e.id===f);S.value=i?f:f=``,I()}catch(e){b.innerHTML=`
         <div class="dsh-ph-empty">
           <div class="dsh-ph-empty-icon">⚠️</div>
           <div class="dsh-ph-empty-text">加载项目卷宗失败: ${e?.message||e}</div>

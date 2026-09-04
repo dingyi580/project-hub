@@ -1704,7 +1704,7 @@ export function buildOverlay(close?: () => void): HTMLElement {
       </div>
     </div>
     <div style="display:flex; align-items:center; gap:12px;">
-      <select class="dsh-ph-btn" id="sel-machine" title="按设备筛选卷宗"><option value="">🖧 全部设备</option></select>
+      <select class="dsh-ph-btn" id="sel-machine" title="按设备筛选卷宗"><option value="">🌐 全部设备</option></select>
       <button class="dsh-ph-btn dsh-ph-btn-primary" id="btn-new"><span>＋</span> 签署立项</button>
       <button class="dsh-ph-btn" id="btn-archive"><span>↻</span> 同步最新进展</button>
       <button class="dsh-ph-btn dsh-ph-btn-icon dsh-ph-btn-close" id="btn-close" title="按 ESC 退出">✕</button>
@@ -2604,8 +2604,8 @@ export function buildOverlay(close?: () => void): HTMLElement {
       // 下拉每次按服务端返回的设备表重建，机器下线/吊销后不会留幽灵选项。
       // 「全部设备」严格等于各台相加，所以未归机那批必须单列一档，否则它们没地方看。
       selMachine.innerHTML = ''
-      selMachine.appendChild(new Option('🖧 全部设备', ''))
-      for (const m of machines) selMachine.appendChild(new Option(`🖥 ${m.title || m.id}`, m.id))
+      selMachine.appendChild(new Option('🌐 全部设备', ''))
+      for (const m of machines) selMachine.appendChild(new Option(`💻 ${m.title || m.id}`, m.id))
       if (unmachined > 0) selMachine.appendChild(new Option(`🌿 服务端 Git · 未归机 ${unmachined}`, '__unmachined__'))
       const ok = machineFilter === ''
         || (machineFilter === '__unmachined__' && unmachined > 0)
