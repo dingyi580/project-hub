@@ -176,6 +176,52 @@ function compactEvents(file, events) {
   writeFileSync(temp, [...events.values()].map(event => JSON.stringify(event)).join('\n') + (events.size ? '\n' : ''), 'utf8')
   renameSync(temp, file)
 }
+/**
+ * 归一化一条外部上报的事件（来自 DSH 之外的采集器，例如 Claude Code 订阅侧）。
+ * 只做类型收敛与必填校验，不改语义：外部采集器负责保证 id 全局唯一且已去重。
+ * 未知字段原样保留（如 accountUuid 等归属信息），下游聚合按需取用。
+ */
+function normalizeExternalEvent(raw) {
+  if (!raw || typeof raw !== 'object') return null
+  const id = text(raw.id).trim()
+  const ts = Number(raw.ts)
+  if (!id || !Number.isFinite(ts) || ts <= 0) return null
+  const inputTokens = safeNumber(raw.inputTokens)
+  const outputTokens = safeNumber(raw.outputTokens)
+  const cacheReadTokens = safeNumber(raw.cacheReadTokens)
+  const cacheWriteTokens = safeNumber(raw.cacheWriteTokens)
+  const reasoningTokens = safeNumber(raw.reasoningTokens)
+  const cwd = canonicalPath(raw.cwd || raw.workspacePath) || ''
+  const sessionId = text(raw.sessionId) || id
+  const status = ['success', 'error', 'blocked', 'cancelled'].includes(raw.status) ? raw.status : 'success'
+  return {
+    ...raw,
+    id,
+    sessionId,
+    ts,
+    cwd,
+    workspacePath: canonicalPath(raw.workspacePath) || cwd,
+    vendor: text(raw.vendor, 'unknown') || 'unknown',
+    model: text(raw.model, 'unknown') || 'unknown',
+    rootSessionId: text(raw.rootSessionId) || sessionId,
+    parentSessionId: text(raw.parentSessionId),
+    delegationDepth: safeNumber(raw.delegationDepth),
+    origin: text(raw.origin, 'main') || 'main',
+    inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, reasoningTokens,
+    totalTokens: safeNumber(raw.totalTokens) || (inputTokens + outputTokens + cacheReadTokens + cacheWriteTokens + reasoningTokens),
+    calls: safeNumber(raw.calls) || 1,
+    status,
+    durationMs: safeNumber(raw.durationMs),
+    ttftMs: safeNumber(raw.ttftMs),
+    tokensPerSec: safeNumber(raw.tokensPerSec),
+    contextPeakTokens: safeNumber(raw.contextPeakTokens),
+    contextWindowTokens: safeNumber(raw.contextWindowTokens),
+    turn: safeNumber(raw.turn),
+    step: safeNumber(raw.step),
+    source: text(raw.source, 'external') || 'external',
+    recordedAt: text(raw.recordedAt) || new Date(ts).toISOString(),
+  }
+}
 function parseJsonBody(req) {
   return new Promise(resolveBody => {
     let body = ''
@@ -190,17 +236,41 @@ function json(res, status, data) {
 }
 function response(data, meta = {}) { return { ok: true, data, meta: { schemaVersion: VERSION, generatedAt: now(), ...meta } } }
 function errorResponse(message, code = 'BAD_REQUEST') { return { ok: false, error: { code, message }, meta: { schemaVersion: VERSION, generatedAt: now() } } }
+/** Intl.DateTimeFormat 的构造远比 format 本身贵，按时区缓存；聚合是逐事件调用的热点。 */
+const DTF_CACHE = new Map()
+function dtf(timezone, withMinute) {
+  const tz = timezone || 'UTC'
+  const key = tz + (withMinute ? '|m' : '|h')
+  let f = DTF_CACHE.get(key)
+  if (!f) {
+    const opts = { timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', hourCycle: 'h23' }
+    if (withMinute) opts.minute = '2-digit'
+    f = new Intl.DateTimeFormat('en-CA', opts)   // 时区非法时抛出，由调用方回退 UTC
+    DTF_CACHE.set(key, f)
+  }
+  return f
+}
+const DATE_PARTS_CACHE = new Map()
 function dateParts(ts, timezone) {
+  const ck = ts + '|' + (timezone || 'UTC')
+  const hit = DATE_PARTS_CACHE.get(ck)
+  if (hit) return hit
+  const value = dateParts_(ts, timezone)
+  if (DATE_PARTS_CACHE.size > 400000) DATE_PARTS_CACHE.clear()
+  DATE_PARTS_CACHE.set(ck, value)
+  return value
+}
+function dateParts_(ts, timezone) {
   try {
-    const parts = new Intl.DateTimeFormat('en-CA', { timeZone: timezone || 'UTC', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', hourCycle: 'h23' }).formatToParts(new Date(ts))
+    const parts = dtf(timezone, false).formatToParts(new Date(ts))
     const out = Object.fromEntries(parts.filter(p => p.type !== 'literal').map(p => [p.type, p.value]))
     return { date: `${out.year}-${out.month}-${out.day}`, hour: Number(out.hour || 0) }
-  } catch { return dateParts(ts, 'UTC') }
+  } catch { return dateParts_(ts, 'UTC') }
 }
 /** 事件时刻在给定时区下的「日期 + 当天分钟数」，峰谷时段判定就靠这个。 */
 function localStamp(ts, timezone) {
   try {
-    const parts = new Intl.DateTimeFormat('en-CA', { timeZone: timezone || 'UTC', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).formatToParts(new Date(ts))
+    const parts = dtf(timezone, true).formatToParts(new Date(ts))
     const out = Object.fromEntries(parts.filter(p => p.type !== 'literal').map(p => [p.type, p.value]))
     return { date: `${out.year}-${out.month}-${out.day}`, minutes: Number(out.hour || 0) * 60 + Number(out.minute || 0) }
   } catch { return localStamp(ts, 'UTC') }
@@ -235,12 +305,15 @@ function windowCovers(win, minutes) {
  * 全空 = 永久有效，兼容老数据。
  */
 function priceValidAt(p, ts, timezone) {
-  const { date, minutes } = localStamp(ts, timezone)
   const from = text(p.effectiveFrom).trim()
   const to = text(p.effectiveTo).trim()
+  const windows = Array.isArray(p.windows) ? p.windows.map(normWindow).filter(Boolean) : []
+  // 永久有效（无起止日期、无峰谷时段）的定价与时刻无关，直接放行 ——
+  // 否则每条定价、每个事件都要走一次 Intl 时间解析，聚合时这是主要开销。
+  if (!from && !to && windows.length === 0) return true
+  const { date, minutes } = localStamp(ts, timezone)
   if (from && date < from) return false
   if (to && date > to) return false
-  const windows = Array.isArray(p.windows) ? p.windows.map(normWindow).filter(Boolean) : []
   if (windows.length === 0) return true
   return windows.some(w => windowCovers(w, minutes))
 }
@@ -403,6 +476,7 @@ export function apply(ctx) {
     }
     workspaceListCache = list
     workspaceListCacheVersion = currentVersion
+    decoratedCache.clear()      // 工作区集合变了，已缓存的归属可能过期
     return list
   }
   const resolveWorkspace = cwd => {
@@ -599,7 +673,7 @@ export function apply(ctx) {
   const metrics = list => {
     const out = { calls: 0, errors: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, reasoningTokens: 0, totalTokens: 0, cost: 0, costInput: 0, costOutput: 0, costCacheRead: 0, costCacheWrite: 0, costReasoning: 0, pricedCalls: 0, durationMs: 0, ttftMs: 0, ttftCount: 0, speed: 0, speedCount: 0, contextPeakTokens: 0, contextWindowTokens: 0 }
     for (const raw of list) {
-      const e = decorate(raw)
+      const e = decorated(raw)
       const c = eventCost(e, pricing, settings.timezone)
       out.calls += 1; out.errors += statusIsError(e.status) ? 1 : 0
       out.inputTokens += safeNumber(e.inputTokens); out.outputTokens += safeNumber(e.outputTokens); out.cacheReadTokens += safeNumber(e.cacheReadTokens); out.cacheWriteTokens += safeNumber(e.cacheWriteTokens); out.reasoningTokens += safeNumber(e.reasoningTokens); out.totalTokens += safeNumber(e.totalTokens)
@@ -611,14 +685,18 @@ export function apply(ctx) {
     return { ...out, errorRate: out.calls ? out.errors / out.calls : 0, avgTtftMs: out.ttftCount ? out.ttftMs / out.ttftCount : null, avgTokensPerSec: out.speedCount ? out.speed / out.speedCount : null, costKnown: out.calls > 0 && out.pricedCalls === out.calls }
   }
   const decoratedCache = new Map()
+  /** 归属解析（工作区/项目）要对全部工作区做 filter+sort，逐事件重算在层级树里会被放大
+      五倍；这里统一走缓存。工作区列表重建时整表失效，见 workspaceList()。 */
+  const decorated = raw => {
+    let hit = decoratedCache.get(raw.id)
+    if (!hit) { hit = decorate(raw); decoratedCache.set(raw.id, hit) }
+    return hit
+  }
   const filterEvents = query => {
     const from = query.get('from') ? Date.parse(query.get('from')) : 0
     const to = query.get('to') ? Date.parse(query.get('to')) + DAY : Date.now() + DAY
     const filters = { workspaceId: query.get('workspaceId') || '', projectId: query.get('projectId') || '', vendor: query.get('vendor') || '', model: query.get('model') || '' }
-    return [...events.values()].filter(e => e.ts >= from && e.ts < to).map(e => {
-      if (!decoratedCache.has(e.id)) decoratedCache.set(e.id, decorate(e))
-      return decoratedCache.get(e.id)
-    }).filter(e => (!filters.workspaceId || e.workspaceId === filters.workspaceId) && (!filters.projectId || e.projectId === filters.projectId) && (!filters.vendor || e.vendor === filters.vendor) && (!filters.model || e.model === filters.model))
+    return [...events.values()].filter(e => e.ts >= from && e.ts < to).map(decorated).filter(e => (!filters.workspaceId || e.workspaceId === filters.workspaceId) && (!filters.projectId || e.projectId === filters.projectId) && (!filters.vendor || e.vendor === filters.vendor) && (!filters.model || e.model === filters.model))
   }
   const valueFor = (event, dimension, timezone) => {
     const parts = dateParts(event.ts, timezone || settings.timezone)
@@ -649,13 +727,25 @@ export function apply(ctx) {
   }
   function hierarchy(list, timezone) {
     const levels = ['date', 'workspace', 'project', 'vendor', 'model']
+    // 原实现每层对每个取值都重新全量 filter 一遍，是 O(层 x 取值数 x 事件数)；
+    // 这里改成单趟分组后直接递归子集，行为与排序保持不变。
+    const SORTED = new Set(['date', 'vendor', 'model'])
     const build = (items, depth) => {
-      const rows = aggregateRows(items, [levels[depth]], timezone)
-      return rows.map(row => {
-        const childValue = row[levels[depth]]
-        const childrenItems = items.filter(e => valueFor(e, levels[depth], timezone) === childValue)
-        return { level: levels[depth], key: childValue, label: childValue, metrics: row.metrics, children: depth + 1 < levels.length ? build(childrenItems, depth + 1) : [] }
-      })
+      const level = levels[depth]
+      const groups = new Map()
+      for (const event of items) {
+        const value = valueFor(event, level, timezone)
+        let bucket = groups.get(value)
+        if (!bucket) { bucket = []; groups.set(value, bucket) }
+        bucket.push(event)
+      }
+      let entries = [...groups.entries()]
+      // 原实现只在 date/vendor/model 这几档上真正排到序（其余档比较键恒为空串），此处照旧
+      if (SORTED.has(level)) entries = entries.sort((a, b) => String(a[0] ?? '').localeCompare(String(b[0] ?? '')))
+      return entries.map(([value, bucket]) => ({
+        level, key: value, label: value, metrics: metrics(bucket),
+        children: depth + 1 < levels.length ? build(bucket, depth + 1) : [],
+      }))
     }
     return build(list, 0)
   }
@@ -756,6 +846,38 @@ export function apply(ctx) {
         return json(res, 200, response({ vendors }))
       }
       if (req.method === 'DELETE' && path === '/pricing') { const body = await parseJsonBody(req); pricing = pricing.filter(p => p.id !== text(body.id)); saveCatalog(); return json(res, 200, response({ deleted: true })) }
+      if (req.method === 'POST' && path === '/ingest') {
+        const body = await parseJsonBody(req)
+        const list = Array.isArray(body) ? body : (Array.isArray(body?.events) ? body.events : [])
+        if (!list.length) return json(res, 400, errorResponse('events 为空或不是数组'))
+        let accepted = 0, duplicated = 0, rejected = 0
+        for (const raw of list) {
+          const event = normalizeExternalEvent(raw)
+          if (!event) { rejected += 1; continue }
+          if (events.has(event.id)) { duplicated += 1; continue }  // 幂等：重传不会重复计账
+          addEvent(event)
+          accepted += 1
+        }
+        return json(res, 200, response({ accepted, duplicated, rejected, total: events.size }))
+      }
+      if (req.method === 'DELETE' && path === '/ingest') {
+        // 外部上报必须有撤回路径：采集器口径修正后，错误批次得能收回，否则一次误推就是永久污染。
+        const body = await parseJsonBody(req)
+        const ids = Array.isArray(body.ids) ? new Set(body.ids.map(x => text(x))) : null
+        const source = text(body.source).trim()
+        if (!ids && !source) return json(res, 400, errorResponse('需要 ids 或 source'))
+        if (source === 'session-log') return json(res, 400, errorResponse('session-log 是 DSH 自采数据，不能从这里删', 'FORBIDDEN'))
+        const before = events.size
+        for (const [id, event] of [...events]) {
+          if ((ids && ids.has(id)) || (source && event.source === source)) {
+            events.delete(id)
+            decoratedCache.delete(id)
+          }
+        }
+        const removed = before - events.size
+        if (removed) compactEvents(eventsFile, events)
+        return json(res, 200, response({ removed, total: events.size }))
+      }
       if (req.method === 'POST' && path === '/rebuild') { void backfill(); return json(res, 202, response({ started: true })) }
       if (req.method === 'GET' && path === '/overview') { 
         const list = filterEvents(url.searchParams)
