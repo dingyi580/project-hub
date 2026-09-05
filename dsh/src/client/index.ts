@@ -973,9 +973,12 @@ let uaSource: 'local' | 'hub' = 'local'
 let uaMachine = ''
 /** 设备筛选里的特殊档：服务端从远端拉的、还没归到任何机器上的项目。与服务端常量一致。 */
 const UNMACHINED = '__unmachined__'
+const ALL_PROJECTS = '__all__'
 /** 服务端设备表 + 未归机计数，供顶栏下拉和卡片标签共用。 */
 let uaMachineList: Array<{ id: string; title: string }> = []
 let uaUnmachined = 0
+let uaAllCount = 0
+let uaOnDeviceCount = 0
 
 async function uaApi(path: string, init?: RequestInit): Promise<any> {
   const isRead = !init?.method || init.method === 'GET'
@@ -2053,22 +2056,31 @@ function buildOverlay(close: () => void): HTMLElement {
     root.classList.toggle('dsh-ph-readonly', hub)
   }
   /**
-   * 「视野」是一个下拉，不是两个：本机、服务器全部设备、服务器某台、未归机，
-   * 平铺成一列选项。值形如 'local' / 'hub:' / 'hub:<设备码>'。
+   * 「视野」是一个下拉，不是两个：本机、服务器全集、服务器全部设备、服务器某台、
+   * 未归机，平铺成一列。值形如 'local' / 'hub:' / 'hub:<设备码>'。
+   *
+   * 「全部项目」和「全部设备」是两回事，别合并：
+   *   全部设备 = 各台相加（这个恒等式必须成立，所以它不含没落机的项目）
+   *   全部项目 = 全部设备 + 未归机（家底全集，不然那批项目在界面上没处看）
    */
   function fillMachineOptions(): void {
-    // 用量事件一律带设备码，没有「未归机」这回事；那一档只在项目视图给。
+    // 用量事件一律带设备码，没有「未归机」这回事；那两档只在项目视图给。
     const withUnmachined = !activeTab.startsWith('ua-') || activeTab === 'ua-projects'
+    const n = (v: number) => (v > 0 ? ` ${v}` : '')
     selScope.textContent = ''
     selScope.appendChild(new Option('📍 本机', 'local'))
-    selScope.appendChild(new Option('🌐 服务器 · 全部设备', 'hub:'))
+    if (withUnmachined && uaUnmachined > 0) {
+      selScope.appendChild(new Option(`🗃 服务器 · 全部项目${n(uaAllCount)}`, `hub:${ALL_PROJECTS}`))
+    }
+    selScope.appendChild(new Option(`🌐 服务器 · 全部设备${withUnmachined ? n(uaOnDeviceCount) : ''}`, 'hub:'))
     for (const m of uaMachineList) selScope.appendChild(new Option(`💻 服务器 · ${m.title || m.id}`, `hub:${m.id}`))
     if (withUnmachined && uaUnmachined > 0) {
       selScope.appendChild(new Option(`🌿 服务器 · 未归机 ${uaUnmachined}`, `hub:${UNMACHINED}`))
     }
     // 当前选中的档可能已经不存在了（机器吊销、未归机清零），退回上一层而不是留个空值
-    if (uaSource === 'hub' && uaMachine === UNMACHINED && !withUnmachined) uaMachine = ''
-    if (uaSource === 'hub' && uaMachine && uaMachine !== UNMACHINED
+    const bucket = uaMachine === UNMACHINED || uaMachine === ALL_PROJECTS
+    if (uaSource === 'hub' && bucket && !withUnmachined) uaMachine = ''
+    if (uaSource === 'hub' && uaMachine && !bucket
       && !uaMachineList.some((m) => m.id === uaMachine)) uaMachine = ''
     selScope.value = uaSource === 'hub' ? `hub:${uaMachine}` : 'local'
   }
@@ -2080,7 +2092,9 @@ function buildOverlay(close: () => void): HTMLElement {
       const r = await fetch(`${API}/hub/proxy?path=${encodeURIComponent('/api/state')}`)
       const payload = await r.json()
       uaUnmachined = Number(payload?.upstream?.unmachinedCount ?? 0)
-    } catch { uaUnmachined = 0 }
+      uaAllCount = Number(payload?.upstream?.allCount ?? 0)
+      uaOnDeviceCount = Number(payload?.upstream?.onDeviceCount ?? 0)
+    } catch { uaUnmachined = 0; uaAllCount = 0; uaOnDeviceCount = 0 }
     fillMachineOptions()
   }
   selScope.onchange = () => {
@@ -2958,6 +2972,8 @@ function buildOverlay(close: () => void): HTMLElement {
         ws = { workspaces: [] } // 远端没有本机工作区的概念
         uaMachineList = (st.machines ?? []).map((m: any) => ({ id: m.id, title: m.title || m.id }))
         uaUnmachined = Number(st.unmachinedCount ?? 0)
+        uaAllCount = Number(st.allCount ?? 0)
+        uaOnDeviceCount = Number(st.onDeviceCount ?? 0)
         fillMachineOptions() // 吊销/下线的机器不会留幽灵项
       } else {
         ;[st, ws] = await Promise.all([api('/state'), api('/workspaces')])

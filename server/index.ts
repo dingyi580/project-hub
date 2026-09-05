@@ -38,6 +38,7 @@ const syncer = createSyncer(cfg, providers)
 const usageHub = createUsageHub(cfg.dataDir)
 /** 设备筛选里的特殊档：服务端从远端拉的、还没归到任何机器上的项目。 */
 const UNMACHINED = '__unmachined__'
+const ALL_PROJECTS = '__all__'
 const DEVICE_SESSION_TTL = 365 * 24 * 60 * 60 * 1000
 /** 设备会话在 /api 下只允许这几条——推自己的项目、读列表。 */
 const DEVICE_API_ROUTES = new Set(['POST /project/device-sync', 'GET /state', 'GET /health'])
@@ -297,7 +298,7 @@ function serveStatic(req: IncomingMessage, res: ServerResponse): boolean {
     serveUiHtml(join(cfg.webDir, 'index.html'), '', res)
     return true
   }
-  if (path === '/main.js' || path === '/favicon.svg') {
+  if (path === '/main.js' || path === '/favicon.svg' || path === '/gallery.html') {
     return serveFile(join(cfg.webDir, path.slice(1)), res)
   }
   return false
@@ -572,13 +573,17 @@ async function handleApi(req: IncomingMessage, res: ServerResponse): Promise<voi
     const mine = visible
       ? store.all().filter((p) => (seeServerGit && p.origin === 'git') || p.machines.some((m) => visible.has(m)))
       : store.all()
-    // 「全部设备」必须等于各台相加，所以它只算落到了机器上的项目。
-    // 服务端自己从远端拉、还没在任何机器上出现过的那批单独一档（UNMACHINED），
-    // 混进「全部」会让两个数永远对不上。
+    // 三档，别混：
+    //   ALL_PROJECTS  家底全集，落了机器的 + 服务端自己从远端拉还没落机的
+    //   ''（默认）     「全部设备」——只算落到机器上的，这样它才等于各台相加
+    //   UNMACHINED    只看还没落机的那批
+    // 「全部设备」若把没落机的也算进去，它就永远大于各台之和，两个数对不上。
+    // 但全集也得有地方看，否则那批项目在界面上凭空消失。
     const want = String(url.searchParams.get('machine') ?? '').trim()
     const onDevice = mine.filter((p) => p.machines.length > 0)
     const unmachined = mine.filter((p) => p.machines.length === 0)
-    const projects = want === UNMACHINED ? unmachined
+    const projects = want === ALL_PROJECTS ? mine
+      : want === UNMACHINED ? unmachined
       : want ? onDevice.filter((p) => p.machines.includes(want))
       : onDevice
     return ok(res, {
@@ -586,6 +591,8 @@ async function handleApi(req: IncomingMessage, res: ServerResponse): Promise<voi
       meta: store.meta(),
       machines: usageHub.machineList(isAdmin ? undefined : session.username),
       unmachinedCount: unmachined.length,
+      onDeviceCount: onDevice.length,
+      allCount: mine.length,
     })
   }
 

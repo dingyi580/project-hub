@@ -2144,6 +2144,7 @@ const syncer = createSyncer(cfg, providers);
 const usageHub = createUsageHub(cfg.dataDir);
 /** 设备筛选里的特殊档：服务端从远端拉的、还没归到任何机器上的项目。 */
 const UNMACHINED = "__unmachined__";
+const ALL_PROJECTS = "__all__";
 const DEVICE_SESSION_TTL = 31536e6;
 /** 设备会话在 /api 下只允许这几条——推自己的项目、读列表。 */
 const DEVICE_API_ROUTES = /* @__PURE__ */ new Set([
@@ -2372,7 +2373,7 @@ function serveStatic(req, res) {
 		serveUiHtml(join(cfg.webDir, "index.html"), "", res);
 		return true;
 	}
-	if (path === "/main.js" || path === "/favicon.svg") return serveFile(join(cfg.webDir, path.slice(1)), res);
+	if (path === "/main.js" || path === "/favicon.svg" || path === "/gallery.html") return serveFile(join(cfg.webDir, path.slice(1)), res);
 	return false;
 }
 const repoSummaryCache = /* @__PURE__ */ new Map();
@@ -2615,12 +2616,14 @@ async function handleApi(req, res) {
 		const want = String(url.searchParams.get("machine") ?? "").trim();
 		const onDevice = mine.filter((p) => p.machines.length > 0);
 		const unmachined = mine.filter((p) => p.machines.length === 0);
-		const projects = want === UNMACHINED ? unmachined : want ? onDevice.filter((p) => p.machines.includes(want)) : onDevice;
+		const projects = want === ALL_PROJECTS ? mine : want === UNMACHINED ? unmachined : want ? onDevice.filter((p) => p.machines.includes(want)) : onDevice;
 		return ok(res, {
 			projects,
 			meta: store.meta(),
 			machines: usageHub.machineList(isAdmin ? void 0 : session.username),
-			unmachinedCount: unmachined.length
+			unmachinedCount: unmachined.length,
+			onDeviceCount: onDevice.length,
+			allCount: mine.length
 		});
 	}
 	if (method === "GET" && path === "/pulls") {
