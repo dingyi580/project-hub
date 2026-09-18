@@ -20,6 +20,7 @@ import collect as cc                      # noqa: E402  Claude Code
 import collect_codex as cx                # noqa: E402  Codex
 import collect_zcode as zc                # noqa: E402  ZCode
 import collect_kimi as km                 # noqa: E402  Kimi 桌面 App
+import collect_trae as tr                 # noqa: E402  TRAE SOLO CN
 
 
 def main():
@@ -31,7 +32,8 @@ def main():
     out = {"ok": True, "collected": {}, "errors": {}}
     try:
         for key, fn in (("claude-code", cc.collect), ("codex", cx.collect),
-                        ("zcode", zc.collect), ("kimi-app", km.collect)):
+                        ("zcode", zc.collect), ("kimi-app", km.collect),
+                        ("trae-solo", tr.collect)):
             try:
                 r = fn()
                 out["collected"][key] = r[0] if isinstance(r, tuple) else r
