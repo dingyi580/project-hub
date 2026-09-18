@@ -40,8 +40,8 @@ const usageHub = createUsageHub(cfg.dataDir)
 const UNMACHINED = '__unmachined__'
 const ALL_PROJECTS = '__all__'
 const DEVICE_SESSION_TTL = 365 * 24 * 60 * 60 * 1000
-/** 设备会话在 /api 下只允许这几条——推自己的项目、读列表。 */
-const DEVICE_API_ROUTES = new Set(['POST /project/device-sync', 'GET /state', 'GET /health'])
+/** 设备会话在 /api 下只允许这几条——推自己的项目、读列表与状态（含 PR）。 */
+const DEVICE_API_ROUTES = new Set(['POST /project/device-sync', 'GET /state', 'GET /health', 'GET /pulls', 'GET /project/repos'])
 
 function bearerToken(req: IncomingMessage): string | undefined {
   const raw = String(req.headers.authorization ?? '')
