@@ -38,8 +38,12 @@ export function collectorHome() {
         return legacy;
     return join(homedir(), '.dsh', 'usage-collectors');
 }
+// collect_all.py 会 import 这里的每一个 collect_*.py。**加采集器时这份清单必须同步加**，
+// 否则铺过去的 collect_all.py 导入一个没铺的模块，ModuleNotFoundError 会让四家一起停采
+// （2026-09-20 的 collect_trae.py 就是这么漏的，直到 11-03 才发现）。
 const SCRIPTS = [
-    'collect.py', 'collect_codex.py', 'collect_zcode.py', 'collect_kimi.py', 'collect_all.py',
+    'collect.py', 'collect_codex.py', 'collect_zcode.py', 'collect_kimi.py', 'collect_trae.py',
+    'collect_all.py',
     'codex-notify.sh', 'codex-notify.cmd',
 ];
 const DATA_FILES = ['catalog.json']; // 只在缺失时铺，用户可能改过定价表

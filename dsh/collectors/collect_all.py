@@ -16,11 +16,24 @@ DIR = os.path.dirname(os.path.abspath(__file__))
 if DIR not in sys.path:
     sys.path.insert(0, DIR)
 
-import collect as cc                      # noqa: E402  Claude Code
-import collect_codex as cx                # noqa: E402  Codex
-import collect_zcode as zc                # noqa: E402  ZCode
-import collect_kimi as km                 # noqa: E402  Kimi 桌面 App
-import collect_trae as tr                 # noqa: E402  TRAE SOLO CN
+import collect as cc                      # noqa: E402  Claude Code —— 锁、配置、投递都在它身上，必须有
+
+# 其余各家动态导入：模块文件没铺到（插件的 SCRIPTS 清单漏了、用户删了）时记一笔跳过，
+# **不能让整个入口起不来**——顶层 import 崩掉会把四家一起停采，而且静悄悄的，
+# 账本只是不再增长，没有任何报错能被看到（2026-09-20 → 11-03 就这么丢了六周）。
+OPTIONAL = (
+    ("codex", "collect_codex"),
+    ("zcode", "collect_zcode"),
+    ("kimi-app", "collect_kimi"),
+    ("trae-solo", "collect_trae"),
+)
+
+
+def _load(mod):
+    try:
+        return __import__(mod), None
+    except Exception as e:                # 缺文件、语法错、依赖缺失，一律降级为跳过这一家
+        return None, "%s: %s" % (type(e).__name__, str(e)[:160])
 
 
 def main():
@@ -31,13 +44,19 @@ def main():
     started = time.time()
     out = {"ok": True, "collected": {}, "errors": {}}
     try:
-        for key, fn in (("claude-code", cc.collect), ("codex", cx.collect),
-                        ("zcode", zc.collect), ("kimi-app", km.collect),
-                        ("trae-solo", tr.collect)):
+        sources = [("claude-code", cc.collect)]
+        for key, mod in OPTIONAL:
+            m, err = _load(mod)
+            if m is None:
+                out["collected"][key] = 0
+                out["errors"][key] = "未加载 %s（%s）" % (mod, err)
+                continue
+            sources.append((key, m.collect))
+        for key, fn in sources:
             try:
                 r = fn()
                 out["collected"][key] = r[0] if isinstance(r, tuple) else r
-            except Exception as e:         # 一家挂了不能带塌另外两家
+            except Exception as e:         # 一家挂了不能带塌其它几家
                 out["collected"][key] = 0
                 out["errors"][key] = str(e)[:200]
         try:
