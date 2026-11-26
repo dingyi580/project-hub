@@ -13,8 +13,30 @@ Codex 的账记在 rollout 日志的 event_msg/token_count 里：
 
 用法：collect_codex.py [--rebuild]
 """
-import glob, json, os, sys
+import glob, json, os, re, sys
 from datetime import datetime, timezone
+
+PAREN_EFFORT_RE = re.compile(
+    r"\s*\(\s*(?:thinking|non-thinking|reasoning|non-reasoning|minimal|low|medium|high|xhigh|x-high|extra[\s-]+high|max(?:\s+fast)?)(?:\s+thinking)?\s*\)\s*$",
+    re.IGNORECASE,
+)
+EFFORT_SUFFIX_RE = re.compile(
+    r"(?:[:$](?:thinking|non-thinking|reasoning|non-reasoning|minimal|low|medium|high|xhigh|x-high|extra-high|max(?:-fast)?)|(?:-tiered)?-(?:minimal|low|medium|high|xhigh|x-high|extra-high)(?:-fast)?)$",
+    re.IGNORECASE,
+)
+MAX_EFFORT_FAMILY_RE = re.compile(r"^(?:[a-z0-9_.-]+/+)?(?:swe-\d|claude-|gpt-|gemini-|codex-|o\d|glm-5)", re.IGNORECASE)
+
+
+def _strip_effort(raw):
+    s = PAREN_EFFORT_RE.sub("", str(raw or "").strip()).strip()
+    while s:
+        nxt = EFFORT_SUFFIX_RE.sub("", s).strip()
+        if MAX_EFFORT_FAMILY_RE.match(nxt):
+            nxt = re.sub(r"-max(?:-fast)?$", "", nxt, flags=re.IGNORECASE).strip()
+        if nxt == s:
+            break
+        s = nxt
+    return s
 
 HOME       = os.path.expanduser("~")
 CODEX_HOME = os.environ.get("CODEX_HOME") or os.path.join(HOME, ".codex")
@@ -97,7 +119,7 @@ def _default_codex_model():
                 if s.startswith("model") and "=" in s:
                     k, v = s.split("=", 1)
                     if k.strip() == "model":
-                        val = v.strip().strip('"').strip("'").strip()
+                        val = _strip_effort(v.strip().strip('"').strip("'").strip())
                         if val:
                             return val
     except OSError:
@@ -143,7 +165,7 @@ def parse(path, marks, session_models=None):
             continue
         if kind == "turn_context":
             cwd = payload.get("cwd") or cwd
-            m = str(payload.get("model") or "").strip()
+            m = _strip_effort(payload.get("model") or "")
             if m and m.lower() != "unknown":
                 model = m
                 if not first_seen_model:

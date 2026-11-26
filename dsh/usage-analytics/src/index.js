@@ -181,13 +181,70 @@ function compactEvents(file, events) {
  * 只做类型收敛与必填校验，不改语义：外部采集器负责保证 id 全局唯一且已去重。
  * 未知字段原样保留（如 accountUuid 等归属信息），下游聚合按需取用。
  */
+const PAREN_EFFORT_RE = /\s*\(\s*(?:thinking|non-thinking|reasoning|non-reasoning|minimal|low|medium|high|xhigh|x-high|extra[\s-]+high|max(?:\s+fast)?)(?:\s+thinking)?\s*\)\s*$/i
+const DELIM_EFFORT_RE = /[:$](?:thinking|non-thinking|reasoning|non-reasoning|minimal|low|medium|high|xhigh|x-high|extra-high|max(?:-fast)?)$/i
+const HYPHEN_EFFORT_RE = /(?:-tiered)?-(?:minimal|low|medium|high|xhigh|x-high|extra-high)(?:-fast)?$/i
+const MAX_EFFORT_FAMILY_RE = /^(?:[a-z0-9_.-]+\/+)?(?:swe-\d|claude-|gpt-|gemini-|codex-|o\d|glm-5)/i
+const REASONING_TOGGLE_RE = /^(?:[a-z0-9_.-]+\/+)?(?:claude-|gemini-|gpt-|grok-|deepseek-|glm-)/i
+const AGY_MODEL_MAP = {
+  'orchestrator': 'Gemini 4 Carbon',
+  'orchestrator (carbon)': 'Gemini 4 Carbon',
+  'orchestrator (argon)': 'Gemini 4 Argon',
+  'orchestrator (neon)': 'Gemini 4 Neon',
+  'orchestrator (hydrogen)': 'Gemini 4 Hydrogen',
+  'gemini-pro-orchestrator': 'Gemini 4 Carbon',
+  'gemini-pro-orchestrator-carbon': 'Gemini 4 Carbon',
+  'gemini-pro-orchestrator-g1-pro': 'Gemini 4 Argon',
+  'gemini-pro-orchestrator-argon': 'Gemini 4 Argon',
+  'gemini-pro-orchestrator-neon': 'Gemini 4 Neon',
+  'gemini-pro-orchestrator-hydrogen': 'Gemini 4 Hydrogen',
+  'gemini-3.5-flash-lite': 'Gemini 3.8 Flash',
+  'gemini-flash-worker-agy': 'Gemini 3.8 Flash',
+  'flash_lite': 'Gemini 3.8 Flash',
+  'flash': 'Gemini 3.8 Flash',
+}
+const ZCODE_CANON_MAP = {
+  'glm-5.3': 'GLM-5.3',
+  'glm-5.3-flash': 'GLM-5.3-Flash',
+  'glm-5.4': 'GLM-5.4',
+}
+
+function normalizeModelName(rawModel, rawVendor = '') {
+  let s = text(rawModel).trim()
+  if (!s) return ''
+  const vLow = text(rawVendor).trim().toLowerCase()
+  if (vLow === 'antigravity') {
+    const low0 = s.toLowerCase()
+    if (AGY_MODEL_MAP[low0]) return AGY_MODEL_MAP[low0]
+    const mOrch = /^orchestrator\s*\(\s*([a-z0-9.\s-]+?)\s*\)$/i.exec(s)
+    if (mOrch) {
+      const inner = mOrch[1].trim().toLowerCase()
+      if (['carbon', 'argon', 'neon', 'hydrogen'].includes(inner)) {
+        return 'Gemini 4 ' + inner[0].toUpperCase() + inner.slice(1)
+      }
+    }
+  }
+  s = s.replace(PAREN_EFFORT_RE, '').trim()
+  s = s.replace(DELIM_EFFORT_RE, '').trim()
+  while (s) {
+    let next = s.replace(HYPHEN_EFFORT_RE, '').trim()
+    if (MAX_EFFORT_FAMILY_RE.test(next)) next = next.replace(/-max(?:-fast)?$/i, '').trim()
+    if (REASONING_TOGGLE_RE.test(next)) next = next.replace(/-(?:thinking|non-thinking|reasoning|non-reasoning)$/i, '').trim()
+    if (next === s) break
+    s = next
+  }
+  if (vLow === 'antigravity' && AGY_MODEL_MAP[s.toLowerCase()]) return AGY_MODEL_MAP[s.toLowerCase()]
+  if (vLow === 'zcode' && ZCODE_CANON_MAP[s.toLowerCase()]) return ZCODE_CANON_MAP[s.toLowerCase()]
+  return s
+}
+
 function normalizeExternalEvent(raw) {
   if (!raw || typeof raw !== 'object') return null
   const id = text(raw.id).trim()
   const ts = Number(raw.ts)
   if (!id || !Number.isFinite(ts) || ts <= 0) return null
   const vendor = text(raw.vendor).trim()
-  const model = text(raw.model).trim()
+  const model = normalizeModelName(raw.model, vendor)
   // 全链路入口防线：拒绝无供应商/无模型、unknown 或异常脏模型名进入账本
   if (!vendor || vendor.toLowerCase() === 'unknown') return null
   if (!model || model.toLowerCase() === 'unknown' || model.length > 80 || model.toLowerCase().includes('comment on this')) return null
@@ -387,9 +444,13 @@ function eventUsage(data) {
 }
 function routeFrom(data, fallback) {
   const source = data?.message?.source
-  if (source?.kind === 'model') return { vendor: text(source.provider, fallback?.vendor || 'unknown'), model: text(source.model, fallback?.model || 'unknown') }
+  if (source?.kind === 'model') {
+    const v = text(source.provider, fallback?.vendor || 'unknown')
+    return { vendor: v, model: normalizeModelName(text(source.model, fallback?.model || 'unknown'), v) || 'unknown' }
+  }
   const header = data?.header?.config || data?.config
-  return { vendor: text(header?.provider, fallback?.vendor || 'unknown'), model: text(header?.model, fallback?.model || 'unknown') }
+  const v = text(header?.provider, fallback?.vendor || 'unknown')
+  return { vendor: v, model: normalizeModelName(text(header?.model, fallback?.model || 'unknown'), v) || 'unknown' }
 }
 function chunkHasToken(chunk) {
   if (!chunk || typeof chunk !== 'object') return false
@@ -564,8 +625,10 @@ export function apply(ctx) {
     const firstTokenAt = finite(step?.firstTokenAt, 0)
     const output = usage.outputTokens
     const speed = output > 0 && durationMs > 0 ? output / (durationMs / 1000) : null
+      const vNorm = text(route.vendor, 'unknown')
+      const mNorm = normalizeModelName(text(route.model, 'unknown'), vNorm) || 'unknown'
     return {
-      id, sessionId, ts: finite(time, Date.now()), cwd: workspacePath, workspacePath, vendor: text(route.vendor, 'unknown'), model: text(route.model, 'unknown'),
+      id, sessionId, ts: finite(time, Date.now()), cwd: workspacePath, workspacePath, vendor: vNorm, model: mNorm,
       rootSessionId: family.rootSessionId, parentSessionId: family.parentSessionId, delegationDepth: family.delegationDepth, origin: family.origin,
       inputTokens: usage.inputTokens, outputTokens: usage.outputTokens, cacheReadTokens: usage.cacheReadTokens, cacheWriteTokens: usage.cacheWriteTokens, reasoningTokens: usage.reasoningTokens, totalTokens: usage.totalTokens,
       calls: 1, status, durationMs, ttftMs: firstTokenAt && finite(step?.startAt) ? Math.max(0, firstTokenAt - step.startAt) : null, tokensPerSec: speed,
@@ -577,7 +640,8 @@ export function apply(ctx) {
     const state = sessionState(sessionId, header)
     const data = event?.data || {}
     if (event.type === 'request/context') {
-      state.route = { vendor: text(data.provider, 'unknown'), model: text(data.model, 'unknown') }
+      const v = text(data.provider, 'unknown')
+      state.route = { vendor: v, model: normalizeModelName(text(data.model, 'unknown'), v) || 'unknown' }
       state.contextWindow = safeNumber(data.contextWindow)
       return
     }

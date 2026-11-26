@@ -143,12 +143,28 @@ def legacy_files():
 WD_RE = re.compile(r"^wd_(.+)_[0-9a-f]{8,}$")
 
 
+PAREN_EFFORT_RE = re.compile(
+    r"\s*\(\s*(?:thinking|non-thinking|reasoning|non-reasoning|minimal|low|medium|high|xhigh|x-high|extra[\s-]+high|max(?:\s+fast)?)(?:\s+thinking)?\s*\)\s*$",
+    re.IGNORECASE,
+)
+EFFORT_SUFFIX_RE = re.compile(
+    r"(?:[:$](?:thinking|non-thinking|reasoning|non-reasoning|minimal|low|medium|high|xhigh|x-high|extra-high|max(?:-fast)?)|(?:-tiered)?-(?:minimal|low|medium|high|xhigh|x-high|extra-high)(?:-fast)?)$",
+    re.IGNORECASE,
+)
+
+
 def _clean_model(raw):
     s = str(raw or "").strip()
     if not s or s.lower() == "unknown":
         return None
     if s.startswith("kimi-code/"):
         s = s[len("kimi-code/"):]
+    s = PAREN_EFFORT_RE.sub("", s).strip()
+    while s:
+        nxt = EFFORT_SUFFIX_RE.sub("", s).strip()
+        if nxt == s:
+            break
+        s = nxt
     if s == "k3":
         return "kimi-k3"
     return s or None

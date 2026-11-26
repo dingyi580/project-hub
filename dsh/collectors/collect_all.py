@@ -25,7 +25,12 @@ OPTIONAL = (
     ("codex", "collect_codex"),
     ("zcode", "collect_zcode"),
     ("kimi-app", "collect_kimi"),
-    ("trae-solo", "collect_trae"),
+    ("trae", "collect_trae"),
+    ("antigravity", "collect_antigravity"),
+    ("devin", "collect_devin"),
+    ("direct-api", "collect_direct_api"),
+    ("codebuddy", "collect_codebuddy"),
+    ("qoder", "collect_qoder"),
 )
 
 

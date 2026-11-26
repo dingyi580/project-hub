@@ -36,6 +36,24 @@ OK_STOPS = {"end_turn", "tool_use", "max_tokens", "stop_sequence", None, ""}
 
 
 UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+PAREN_EFFORT_RE = re.compile(
+    r"\s*\(\s*(?:thinking|non-thinking|reasoning|non-reasoning|minimal|low|medium|high|xhigh|x-high|extra[\s-]+high|max(?:\s+fast)?)(?:\s+thinking)?\s*\)\s*$",
+    re.IGNORECASE,
+)
+EFFORT_SUFFIX_RE = re.compile(
+    r"(?:[:$](?:thinking|non-thinking|reasoning|non-reasoning|minimal|low|medium|high|xhigh|x-high|extra-high|max(?:-fast)?)|(?:-tiered)?-(?:thinking|non-thinking|reasoning|non-reasoning|minimal|low|medium|high|xhigh|x-high|extra-high|max(?:-fast)?))$",
+    re.IGNORECASE,
+)
+
+
+def _strip_effort(raw):
+    s = PAREN_EFFORT_RE.sub("", str(raw or "").strip()).strip()
+    while s:
+        nxt = EFFORT_SUFFIX_RE.sub("", s).strip()
+        if nxt == s:
+            break
+        s = nxt
+    return s
 
 
 def desktop_roots():
@@ -174,7 +192,7 @@ def flush_group(group, prev_ts, turn, step, models, amap, cur):
         src = "unknown"
     email = cur.get("emailAddress", "") if acct == cur.get("accountUuid") else ""
     side   = bool(head.get("isSidechain"))
-    raw_model = str(msg.get("model") or "").strip()
+    raw_model = _strip_effort(msg.get("model") or "")
     if not raw_model or raw_model.lower() == "unknown":
         # 合成错误消息若无模型且 0 token 直接跳过，避免污染账本
         if inp + out + cread + cwrite == 0:

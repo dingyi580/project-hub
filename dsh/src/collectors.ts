@@ -44,6 +44,7 @@ export function collectorHome(): string {
 // （2026-09-20 的 collect_trae.py 就是这么漏的，直到 11-03 才发现）。
 const SCRIPTS = [
   'collect.py', 'collect_codex.py', 'collect_zcode.py', 'collect_kimi.py', 'collect_trae.py',
+  'collect_antigravity.py', 'collect_devin.py', 'collect_direct_api.py', 'collect_codebuddy.py', 'collect_qoder.py',
   'collect_all.py',
   'codex-notify.sh', 'codex-notify.cmd',
 ]
@@ -299,6 +300,8 @@ export function collectorStatus(): {
         join(homedir(), '.config', 'kimi-desktop'),
       ]
   const kimiHome = kimiRoots.find((p) => p && existsSync(join(p, 'daimon-share')))
+  const antigravityDir = join(process.env.ANTIGRAVITY_HOME || join(homedir(), '.gemini', 'antigravity'), 'brain')
+  const devinDb = process.env.DEVIN_SESSIONS_DB || join(homedir(), '.local', 'share', 'devin', 'cli', 'sessions.db')
 
   const sources: SourceStatus[] = [
     {
@@ -336,6 +339,24 @@ export function collectorStatus(): {
       wired: existsSync(join(dir, 'collect_kimi.py')),
       trigger: 'DSH 定时拉取（无回调）',
       lastAt: state.kimiUpdatedAt ?? null,
+      note: '',
+    },
+    {
+      key: 'antigravity',
+      label: 'Antigravity',
+      installed: existsSync(antigravityDir),
+      wired: existsSync(join(dir, 'collect_antigravity.py')),
+      trigger: 'DSH 定时拉取（无回调）',
+      lastAt: state.antigravityUpdatedAt ?? null,
+      note: '',
+    },
+    {
+      key: 'devin',
+      label: 'Devin CLI',
+      installed: existsSync(devinDb),
+      wired: existsSync(join(dir, 'collect_devin.py')),
+      trigger: 'DSH 定时拉取（无回调）',
+      lastAt: state.devinUpdatedAt ?? null,
       note: '',
     },
   ]

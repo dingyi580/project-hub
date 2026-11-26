@@ -9,10 +9,40 @@
 """
 import json
 import os
+import re
 import sqlite3
 import sys
 import time
 from datetime import datetime, timezone
+
+PAREN_EFFORT_RE = re.compile(
+    r"\s*\(\s*(?:thinking|non-thinking|reasoning|non-reasoning|minimal|low|medium|high|xhigh|x-high|extra[\s-]+high|max(?:\s+fast)?)(?:\s+thinking)?\s*\)\s*$",
+    re.IGNORECASE,
+)
+EFFORT_SUFFIX_RE = re.compile(
+    r"(?:[:$](?:thinking|non-thinking|reasoning|non-reasoning|minimal|low|medium|high|xhigh|x-high|extra-high|max(?:-fast)?)|(?:-tiered)?-(?:minimal|low|medium|high|xhigh|x-high|extra-high)(?:-fast)?)$",
+    re.IGNORECASE,
+)
+MAX_EFFORT_FAMILY_RE = re.compile(r"^(?:[a-z0-9_.-]+/+)?(?:swe-\d|claude-|gpt-|gemini-|codex-|o\d|glm-5)", re.IGNORECASE)
+ZCODE_CANON_MAP = {
+    "glm-5.3": "GLM-5.3",
+    "glm-5.3-flash": "GLM-5.3-Flash",
+    "glm-5.4": "GLM-5.4",
+}
+
+
+def _normalize_model(raw):
+    s = PAREN_EFFORT_RE.sub("", str(raw or "").strip()).strip()
+    while s:
+        nxt = EFFORT_SUFFIX_RE.sub("", s).strip()
+        if MAX_EFFORT_FAMILY_RE.match(nxt):
+            nxt = re.sub(r"-max(?:-fast)?$", "", nxt, flags=re.IGNORECASE).strip()
+        if nxt == s:
+            break
+        s = nxt
+    if not s or s.lower() == "unknown":
+        return ""
+    return ZCODE_CANON_MAP.get(s.lower(), s)
 
 HOME       = os.path.expanduser("~")
 ZCODE_HOME = os.environ.get("ZCODE_HOME") or os.path.join(HOME, ".zcode")
@@ -97,9 +127,9 @@ def to_event(r, fallback_model=""):
     tps = round(outp / (gen_ms / 1000), 4) if gen_ms > 0 and outp else 0
     sid = "zcode-" + (r["session_id"] or "unknown")
     parent = "zcode-" + r["parent"] if r["parent"] else None
-    model = str(r["model_id"] or "").strip()
-    if not model or model.lower() == "unknown":
-        model = fallback_model
+    model = _normalize_model(r["model_id"])
+    if not model:
+        model = _normalize_model(fallback_model)
     if not model:
         return None
     ev = {
@@ -151,8 +181,8 @@ def collect():
     rows = load_rows()
     session_models = {}
     for r in rows:
-        m = str(r["model_id"] or "").strip()
-        if m and m.lower() != "unknown" and r["session_id"]:
+        m = _normalize_model(r["model_id"])
+        if m and r["session_id"]:
             session_models[r["session_id"]] = m
     with open(EVENTS, "a", encoding="utf-8", newline="\n") as out_fh, \
          open(SEEN, "a", encoding="utf-8", newline="\n") as seen_fh:

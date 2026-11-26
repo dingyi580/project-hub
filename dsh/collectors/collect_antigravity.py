@@ -58,29 +58,48 @@ SETTINGS_BLOCK_RE = re.compile(
 MODEL_CHANGE_RE = re.compile(
     r"changed setting [`'\"]?Model Selection[`'\"]? from .+? to ([^\n<]+?)(?=\.\s|\.$|\n|<|$)"
 )
-# 剥离模型名末尾附带的思考等级 / 推理强度括号，如 (High)、(Medium)、(Low)、(XHigh)、(Thinking)
+# 剥离模型名末尾附带的思考等级 / 推理强度括号，如 (High)、(Medium)、(Low)、(XHigh)、(Max)、(Thinking)
 EFFORT_SUFFIX_RE = re.compile(
-    r"\s*\(\s*(?:thinking|minimal|low|medium|high|xhigh|x-high|extra[\s-]+high)(?:\s+thinking)?\s*\)\s*$",
+    r"\s*\(\s*(?:thinking|non-thinking|reasoning|non-reasoning|minimal|low|medium|high|xhigh|x-high|extra[\s-]+high|max(?:\s+fast)?)(?:\s+thinking)?\s*\)\s*$",
     re.IGNORECASE,
 )
-# 剥离内部 API 模型 ID 的推理强度与 tiered 后缀
+# 剥离内部 API 模型 ID 的推理强度与 tiered 后缀（绝不在模型名中保留任何思考程度）
 RAW_EFFORT_RE = re.compile(
-    r"(?:-tiered)?-(?:thinking|minimal|low|medium|high|xhigh|x-high|extra-high)$",
+    r"(?:[:$](?:thinking|non-thinking|reasoning|non-reasoning|minimal|low|medium|high|xhigh|x-high|extra-high|max(?:-fast)?)|(?:-tiered)?-(?:thinking|non-thinking|reasoning|non-reasoning|minimal|low|medium|high|xhigh|x-high|extra-high|max(?:-fast)?))$",
     re.IGNORECASE,
 )
+ORCHESTRATOR_PAREN_RE = re.compile(r"^orchestrator\s*\(\s*([a-z0-9.\s-]+?)\s*\)$", re.IGNORECASE)
 
-# 将 transcript.jsonl 中 PLANNER_RESPONSE 的内部 model ID / 简写规范映射为与 DSH catalog.json 完全一致的名称
+# 将 transcript.jsonl 中 PLANNER_RESPONSE 的内部 model ID / 简写 / Orchestrator 统一映射为真实底层模型标准名
 RAW_MODEL_MAP = {
     "gemini-3.8-flash": "Gemini 3.8 Flash",
+    "gemini-3.7-flash": "Gemini 3.7 Flash",
+    "gemini-3.5-flash": "Gemini 3.5 Flash",
+    "gemini-3.1-pro": "Gemini 3.1 Pro",
     "flash": "Gemini 3.8 Flash",
     "flash_lite": "Gemini 3.8 Flash",
+    "gemini-3.5-flash-lite": "Gemini 3.8 Flash",
+    "gemini-flash-worker-agy": "Gemini 3.8 Flash",
     "gemini-4-hydrogen": "Gemini 4 Hydrogen",
     "gemini-4-neon": "Gemini 4 Neon",
     "gemini-4-carbon": "Gemini 4 Carbon",
     "gemini-4-argon": "Gemini 4 Argon",
     "claude-opus-5-5": "Claude Opus 5.5",
     "claude-sonnet-5-5": "Claude Sonnet 5.5",
-    "gemini-pro-orchestrator-g1-pro": "Orchestrator (Carbon)",
+    "claude-opus-4-6": "Claude Opus 4.6",
+    "claude-sonnet-4-6": "Claude Sonnet 4.6",
+    # Auto / Orchestrator 模式一律归并回对应的真实底层模型，严禁拆成独立 Orchestrator 模型
+    "orchestrator": "Gemini 4 Carbon",
+    "orchestrator (carbon)": "Gemini 4 Carbon",
+    "orchestrator (argon)": "Gemini 4 Argon",
+    "orchestrator (neon)": "Gemini 4 Neon",
+    "orchestrator (hydrogen)": "Gemini 4 Hydrogen",
+    "gemini-pro-orchestrator": "Gemini 4 Carbon",
+    "gemini-pro-orchestrator-carbon": "Gemini 4 Carbon",
+    "gemini-pro-orchestrator-g1-pro": "Gemini 4 Argon",
+    "gemini-pro-orchestrator-argon": "Gemini 4 Argon",
+    "gemini-pro-orchestrator-neon": "Gemini 4 Neon",
+    "gemini-pro-orchestrator-hydrogen": "Gemini 4 Hydrogen",
     "gpt-oss-120b": "GPT-OSS 120B",
 }
 SHARD_SUFFIX_RE = re.compile(r"-\d+$")
@@ -94,18 +113,31 @@ def _normalize_model(raw):
     # 防御：过滤掉异常长的误抓句子（真实模型名不会超过 64 字符或含 "comment on this"）
     if len(s) > 64 or "comment on this" in s.lower():
         return "unknown"
+    low_raw = s.lower()
+    if low_raw in RAW_MODEL_MAP:
+        return RAW_MODEL_MAP[low_raw]
+    m_orch = ORCHESTRATOR_PAREN_RE.match(s)
+    if m_orch:
+        inner = m_orch.group(1).strip().lower()
+        if inner in ("carbon", "argon", "neon", "hydrogen"):
+            return f"Gemini 4 {inner.capitalize()}"
     cleaned = EFFORT_SUFFIX_RE.sub("", s).strip()
     if not cleaned:
         return "unknown"
     low = cleaned.lower()
     if low.startswith("model_placeholder"):
         return "unknown"
-    base = RAW_EFFORT_RE.sub("", low)
-    if base in RAW_MODEL_MAP:
-        return RAW_MODEL_MAP[base]
     if low in RAW_MODEL_MAP:
         return RAW_MODEL_MAP[low]
-    return cleaned
+    base = low
+    while True:
+        nxt = RAW_EFFORT_RE.sub("", base).strip()
+        if nxt == base:
+            break
+        base = nxt
+    if base in RAW_MODEL_MAP:
+        return RAW_MODEL_MAP[base]
+    return RAW_EFFORT_RE.sub("", cleaned).strip() or "unknown"
 
 
 try:
@@ -661,9 +693,8 @@ def repair_unknown(dry_run=True):
                 continue
             if ev.get("vendor") == VENDOR:
                 old_m = str(ev.get("model") or "")
-                is_bad = (old_m == "unknown" or len(old_m) > 64 or "comment on this" in old_m.lower())
-                new_m = truth.get(ev.get("id"))
-                if is_bad and new_m and new_m != old_m:
+                new_m = truth.get(ev.get("id")) or _normalize_model(old_m)
+                if new_m and new_m != "unknown" and new_m != old_m:
                     ev["model"] = new_m
                     to_fix[ev["id"]] = ev
                     transitions[(old_m[:32], new_m)] += 1

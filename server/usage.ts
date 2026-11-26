@@ -135,6 +135,63 @@ function foldEvent(rollup: Map<string, any>, event: any, timezone: string): void
   if (event.tokensPerSec !== null && event.tokensPerSec !== undefined) { cell.tokensPerSec = safeNumber(cell.tokensPerSec) + safeNumber(event.tokensPerSec); cell.speedCount += 1 }
 }
 
+const PAREN_EFFORT_RE = /\s*\(\s*(?:thinking|non-thinking|reasoning|non-reasoning|minimal|low|medium|high|xhigh|x-high|extra[\s-]+high|max(?:\s+fast)?)(?:\s+thinking)?\s*\)\s*$/i
+const DELIM_EFFORT_RE = /[:$](?:thinking|non-thinking|reasoning|non-reasoning|minimal|low|medium|high|xhigh|x-high|extra-high|max(?:-fast)?)$/i
+const HYPHEN_EFFORT_RE = /(?:-tiered)?-(?:minimal|low|medium|high|xhigh|x-high|extra-high)(?:-fast)?$/i
+const MAX_EFFORT_FAMILY_RE = /^(?:[a-z0-9_.-]+\/+)?(?:swe-\d|claude-|gpt-|gemini-|codex-|o\d|glm-5)/i
+const REASONING_TOGGLE_RE = /^(?:[a-z0-9_.-]+\/+)?(?:claude-|gemini-|gpt-|grok-|deepseek-|glm-)/i
+const AGY_MODEL_MAP: Record<string, string> = {
+  'orchestrator': 'Gemini 4 Carbon',
+  'orchestrator (carbon)': 'Gemini 4 Carbon',
+  'orchestrator (argon)': 'Gemini 4 Argon',
+  'orchestrator (neon)': 'Gemini 4 Neon',
+  'orchestrator (hydrogen)': 'Gemini 4 Hydrogen',
+  'gemini-pro-orchestrator': 'Gemini 4 Carbon',
+  'gemini-pro-orchestrator-carbon': 'Gemini 4 Carbon',
+  'gemini-pro-orchestrator-g1-pro': 'Gemini 4 Argon',
+  'gemini-pro-orchestrator-argon': 'Gemini 4 Argon',
+  'gemini-pro-orchestrator-neon': 'Gemini 4 Neon',
+  'gemini-pro-orchestrator-hydrogen': 'Gemini 4 Hydrogen',
+  'gemini-3.5-flash-lite': 'Gemini 3.8 Flash',
+  'gemini-flash-worker-agy': 'Gemini 3.8 Flash',
+  'flash_lite': 'Gemini 3.8 Flash',
+  'flash': 'Gemini 3.8 Flash',
+}
+const ZCODE_CANON_MAP: Record<string, string> = {
+  'glm-5.3': 'GLM-5.3',
+  'glm-5.3-flash': 'GLM-5.3-Flash',
+  'glm-5.4': 'GLM-5.4',
+}
+
+function normalizeModelName(rawModel: unknown, rawVendor = ''): string {
+  let s = text(rawModel).trim()
+  if (!s) return ''
+  const vLow = text(rawVendor).trim().toLowerCase()
+  if (vLow === 'antigravity') {
+    const low0 = s.toLowerCase()
+    if (AGY_MODEL_MAP[low0]) return AGY_MODEL_MAP[low0]
+    const mOrch = /^orchestrator\s*\(\s*([a-z0-9.\s-]+?)\s*\)$/i.exec(s)
+    if (mOrch) {
+      const inner = mOrch[1].trim().toLowerCase()
+      if (['carbon', 'argon', 'neon', 'hydrogen'].includes(inner)) {
+        return 'Gemini 4 ' + inner[0].toUpperCase() + inner.slice(1)
+      }
+    }
+  }
+  s = s.replace(PAREN_EFFORT_RE, '').trim()
+  s = s.replace(DELIM_EFFORT_RE, '').trim()
+  while (s) {
+    let next = s.replace(HYPHEN_EFFORT_RE, '').trim()
+    if (MAX_EFFORT_FAMILY_RE.test(next)) next = next.replace(/-max(?:-fast)?$/i, '').trim()
+    if (REASONING_TOGGLE_RE.test(next)) next = next.replace(/-(?:thinking|non-thinking|reasoning|non-reasoning)$/i, '').trim()
+    if (next === s) break
+    s = next
+  }
+  if (vLow === 'antigravity' && AGY_MODEL_MAP[s.toLowerCase()]) return AGY_MODEL_MAP[s.toLowerCase()]
+  if (vLow === 'zcode' && ZCODE_CANON_MAP[s.toLowerCase()]) return ZCODE_CANON_MAP[s.toLowerCase()]
+  return s
+}
+
 /** 与上游 normalizeExternalEvent 逐字段对齐；机器身份由上报层盖章（machine 字段）。 */
 function normalizeExternalEvent(raw: any, machine: string): any | null {
   if (!raw || typeof raw !== 'object') return null
@@ -142,7 +199,7 @@ function normalizeExternalEvent(raw: any, machine: string): any | null {
   const ts = Number(raw.ts)
   if (!id || !Number.isFinite(ts) || ts <= 0) return null
   const vendor = text(raw.vendor).trim()
-  const model = text(raw.model).trim()
+  const model = normalizeModelName(raw.model, vendor)
   // 全链路入口防线：拒绝无供应商/无模型、unknown 或异常脏模型名进入中枢账本
   if (!vendor || vendor.toLowerCase() === 'unknown') return null
   if (!model || model.toLowerCase() === 'unknown' || model.length > 80 || model.toLowerCase().includes('comment on this')) return null
