@@ -87,7 +87,25 @@ FIELDS = ("input_tokens", "cached_input_tokens", "cache_write_input_tokens",
           "output_tokens", "reasoning_output_tokens")
 
 
-def parse(path, marks):
+def _default_codex_model():
+    """读取 ~/.codex/config.toml 中配置的默认模型，作为无 turn_context 时的最后兜底。"""
+    cfg = os.path.join(CODEX_HOME, "config.toml")
+    try:
+        with open(cfg, "r", encoding="utf-8", errors="ignore") as fh:
+            for ln in fh:
+                s = ln.strip()
+                if s.startswith("model") and "=" in s:
+                    k, v = s.split("=", 1)
+                    if k.strip() == "model":
+                        val = v.strip().strip('"').strip("'").strip()
+                        if val:
+                            return val
+    except OSError:
+        pass
+    return ""
+
+
+def parse(path, marks, session_models=None):
     """解析一个 rollout，产出 DSH 格式事件。
 
     累计用量的高水位按「会话」维护并跨文件持久化（marks）：一个会话恢复后会新开
@@ -98,7 +116,8 @@ def parse(path, marks):
     stem = os.path.basename(path)[:-6]
     session_id = stem.split("T", 1)[-1].split("-", 3)[-1] if "T" in stem else stem
     cwd = provider = ""
-    model = "unknown"
+    model = (session_models or {}).get(session_id) or ""
+    first_seen_model = ""
     boundary = first_out = 0
     aborted = False
     index = 0
@@ -117,12 +136,20 @@ def parse(path, marks):
             session_id = payload.get("session_id") or payload.get("id") or session_id
             cwd = payload.get("cwd") or cwd
             provider = payload.get("model_provider") or provider
+            if not model and session_models and session_models.get(session_id):
+                model = session_models[session_id]
             if not boundary:
                 boundary = ts
             continue
         if kind == "turn_context":
             cwd = payload.get("cwd") or cwd
-            model = payload.get("model") or model
+            m = str(payload.get("model") or "").strip()
+            if m and m.lower() != "unknown":
+                model = m
+                if not first_seen_model:
+                    first_seen_model = m
+                if session_models is not None:
+                    session_models[session_id] = m
             continue
         if kind != "event_msg":
             continue
@@ -221,7 +248,19 @@ def parse(path, marks):
         })
         boundary, first_out = ts, 0
 
-    return out
+    # 回填在首个 turn_context 之前发出的 token_count 事件，确保不产出 unknown 模型
+    fallback_model = first_seen_model or (session_models or {}).get(session_id) or _default_codex_model()
+    if fallback_model and session_models is not None:
+        session_models[session_id] = fallback_model
+    cleaned = []
+    for ev in out:
+        if not ev["model"] or ev["model"].lower() == "unknown":
+            if fallback_model:
+                ev["model"] = fallback_model
+            else:
+                continue
+        cleaned.append(ev)
+    return cleaned
 
 
 def collect(rebuild=False):
@@ -229,8 +268,9 @@ def collect(rebuild=False):
     state = load_json(STATE, {})
     files = state.setdefault("codexFiles", {})
     marks = state.setdefault("codexMarks", {})
+    session_models = state.setdefault("codexSessionModels", {})
     if rebuild:
-        files.clear(); marks.clear()
+        files.clear(); marks.clear(); session_models.clear()
 
     seen = set()
     if os.path.exists(SEEN):
@@ -247,7 +287,7 @@ def collect(rebuild=False):
             stamp = [st.st_size, int(st.st_mtime)]
             if files.get(path) == stamp:      # 结束的会话不会再变，直接跳过
                 continue
-            for event in parse(path, marks):
+            for event in parse(path, marks, session_models):
                 if event["id"] in seen:
                     continue
                 seen.add(event["id"])
@@ -258,6 +298,7 @@ def collect(rebuild=False):
 
     state["codexFiles"] = files
     state["codexMarks"] = marks
+    state["codexSessionModels"] = session_models
     state["codexUpdatedAt"] = datetime.now(timezone.utc).isoformat()
     tmp = STATE + ".tmp"
     with open(tmp, "w", encoding="utf-8") as fh:

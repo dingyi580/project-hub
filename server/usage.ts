@@ -141,6 +141,11 @@ function normalizeExternalEvent(raw: any, machine: string): any | null {
   const id = text(raw.id).trim()
   const ts = Number(raw.ts)
   if (!id || !Number.isFinite(ts) || ts <= 0) return null
+  const vendor = text(raw.vendor).trim()
+  const model = text(raw.model).trim()
+  // 全链路入口防线：拒绝无供应商/无模型、unknown 或异常脏模型名进入中枢账本
+  if (!vendor || vendor.toLowerCase() === 'unknown') return null
+  if (!model || model.toLowerCase() === 'unknown' || model.length > 80 || model.toLowerCase().includes('comment on this')) return null
   const inputTokens = safeNumber(raw.inputTokens)
   const outputTokens = safeNumber(raw.outputTokens)
   const cacheReadTokens = safeNumber(raw.cacheReadTokens)
@@ -154,8 +159,8 @@ function normalizeExternalEvent(raw: any, machine: string): any | null {
     machine,
     sessionId,
     ts,
-    vendor: text(raw.vendor, 'unknown') || 'unknown',
-    model: text(raw.model, 'unknown') || 'unknown',
+    vendor,
+    model,
     rootSessionId: text(raw.rootSessionId) || sessionId,
     parentSessionId: text(raw.parentSessionId),
     delegationDepth: safeNumber(raw.delegationDepth),

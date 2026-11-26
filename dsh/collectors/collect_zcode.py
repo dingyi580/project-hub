@@ -82,11 +82,14 @@ def load_rows():
         db.close()
 
 
-def to_event(r):
-    inp, outp = r["input_tokens"] or 0, r["output_tokens"] or 0
+def to_event(r, fallback_model=""):
+    raw_inp, outp = r["input_tokens"] or 0, r["output_tokens"] or 0
     rt = r["reasoning_tokens"] or 0
     cr = r["cache_read_input_tokens"] or 0
     cw = r["cache_creation_input_tokens"] or 0
+    # ZCode sqlite 的 input_tokens 已包含 cache_read_input_tokens（与 OpenAI/Codex 一致），
+    # 必须拆出未命中缓存的净输入，否则 DSH 的 totalTokens 和计费会把缓存读取重复算两遍。
+    inp = max(raw_inp - cr, 0)
     dur = r["duration_ms"] or 0
     ttft = r["time_to_first_token_ms"]
     # 出字速度只按「首字之后」那段算，把排队和首字延迟算进去会低估
@@ -94,6 +97,11 @@ def to_event(r):
     tps = round(outp / (gen_ms / 1000), 4) if gen_ms > 0 and outp else 0
     sid = "zcode-" + (r["session_id"] or "unknown")
     parent = "zcode-" + r["parent"] if r["parent"] else None
+    model = str(r["model_id"] or "").strip()
+    if not model or model.lower() == "unknown":
+        model = fallback_model
+    if not model:
+        return None
     ev = {
         "id": ID_PREFIX + r["id"],
         "sessionId": sid,
@@ -101,7 +109,7 @@ def to_event(r):
         "cwd": r["dir"] or "",
         "workspacePath": r["dir"] or "",
         "vendor": VENDOR,
-        "model": r["model_id"] or "unknown",
+        "model": model,
         "rootSessionId": parent or sid,
         "parentSessionId": parent,
         "delegationDepth": 1 if parent else 0,
@@ -140,13 +148,22 @@ def collect():
 
     added = 0
     total = 0
+    rows = load_rows()
+    session_models = {}
+    for r in rows:
+        m = str(r["model_id"] or "").strip()
+        if m and m.lower() != "unknown" and r["session_id"]:
+            session_models[r["session_id"]] = m
     with open(EVENTS, "a", encoding="utf-8", newline="\n") as out_fh, \
          open(SEEN, "a", encoding="utf-8", newline="\n") as seen_fh:
-        for r in load_rows():
+        for r in rows:
             if r["status"] not in STATUS_MAP:
                 continue
             total += 1
-            ev = to_event(r)
+            fb = session_models.get(r["session_id"]) or session_models.get(r["parent"]) or ""
+            ev = to_event(r, fallback_model=fb)
+            if not ev:
+                continue
             if ev["id"] in seen:           # 行会被 ZCode 原地更新，只认第一次
                 continue
             seen.add(ev["id"])

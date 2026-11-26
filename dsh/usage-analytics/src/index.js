@@ -186,6 +186,11 @@ function normalizeExternalEvent(raw) {
   const id = text(raw.id).trim()
   const ts = Number(raw.ts)
   if (!id || !Number.isFinite(ts) || ts <= 0) return null
+  const vendor = text(raw.vendor).trim()
+  const model = text(raw.model).trim()
+  // 全链路入口防线：拒绝无供应商/无模型、unknown 或异常脏模型名进入账本
+  if (!vendor || vendor.toLowerCase() === 'unknown') return null
+  if (!model || model.toLowerCase() === 'unknown' || model.length > 80 || model.toLowerCase().includes('comment on this')) return null
   const inputTokens = safeNumber(raw.inputTokens)
   const outputTokens = safeNumber(raw.outputTokens)
   const cacheReadTokens = safeNumber(raw.cacheReadTokens)
@@ -201,8 +206,8 @@ function normalizeExternalEvent(raw) {
     ts,
     cwd,
     workspacePath: canonicalPath(raw.workspacePath) || cwd,
-    vendor: text(raw.vendor, 'unknown') || 'unknown',
-    model: text(raw.model, 'unknown') || 'unknown',
+    vendor,
+    model,
     rootSessionId: text(raw.rootSessionId) || sessionId,
     parentSessionId: text(raw.parentSessionId),
     delegationDepth: safeNumber(raw.delegationDepth),
@@ -627,8 +632,22 @@ export function apply(ctx) {
     }
   }
   function addErrorEvent(sessionId, header, step, state, status, time, persist) {
+    const usage = step.usage || eventUsage({})
+    let route = routeForStep(state, step)
+    // 子代理或未拿到 request/context 的早夭步骤，先尝试沿父会话继承真实路由
+    if ((!route?.vendor || route.vendor === 'unknown' || !route?.model || route.model === 'unknown')) {
+      const parentId = header?.parentSession || state?.header?.parentSession
+      const parentRoute = parentId ? sessions.get(String(parentId))?.route : null
+      if (parentRoute?.vendor && parentRoute.vendor !== 'unknown' && parentRoute?.model && parentRoute.model !== 'unknown') {
+        route = parentRoute
+      }
+    }
+    // 仍未进入任何模型路由且 0 token 的空失败步不记入账本，避免产生 vendor=unknown / model=unknown 脏数据
+    if ((!route?.vendor || route.vendor === 'unknown' || !route?.model || route.model === 'unknown') && !usage.totalTokens) {
+      return null
+    }
     const id = `${sessionId}:step:${step.turn}:${step.step}:result`
-    const event = baseEvent(sessionId, header, time, routeForStep(state, step), step, state, step.usage || eventUsage({}), status, id)
+    const event = baseEvent(sessionId, header, time, route, step, state, usage, status, id)
     event.error = status
     addEvent(event)
     return event

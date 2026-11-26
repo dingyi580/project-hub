@@ -174,7 +174,13 @@ def flush_group(group, prev_ts, turn, step, models, amap, cur):
         src = "unknown"
     email = cur.get("emailAddress", "") if acct == cur.get("accountUuid") else ""
     side   = bool(head.get("isSidechain"))
-    model  = msg.get("model") or "unknown"
+    raw_model = str(msg.get("model") or "").strip()
+    if not raw_model or raw_model.lower() == "unknown":
+        # 合成错误消息若无模型且 0 token 直接跳过，避免污染账本
+        if inp + out + cread + cwrite == 0:
+            return None
+        raw_model = "claude-code-default"
+    model  = raw_model
     cwd    = head.get("cwd") or ""
 
     return {
