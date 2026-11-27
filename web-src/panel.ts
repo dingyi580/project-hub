@@ -235,6 +235,31 @@ export function ensureStyles(): void {
       background: rgba(180, 40, 40, 0.35); border-color: #f87171; color: #fca5a5;
     }
 
+    /* 设备筛选下拉：借按钮骨架，磨掉原生蓝边、蓝焦点环与系统箭头 */
+    select.dsh-ph-btn {
+      appearance: none; -webkit-appearance: none;
+      padding-right: 34px; max-width: 240px;
+      font-family: Georgia, 'Times New Roman', 'Songti SC', serif;
+      background-color: rgba(18, 35, 78, 0.7);
+      background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' viewBox='0 0 10 6'%3E%3Cpath d='M1 1l4 4 4-4' stroke='%23eed299' stroke-width='1.5' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+      background-repeat: no-repeat;
+      background-position: right 13px center;
+      text-overflow: ellipsis;
+    }
+    select.dsh-ph-btn:hover {
+      background-color: rgba(30, 56, 126, 0.85);
+    }
+    select.dsh-ph-btn:focus, select.dsh-ph-btn:focus-visible {
+      outline: none;
+      border-color: #eed299;
+      background-color: rgba(12, 25, 66, 0.95);
+      box-shadow: 0 0 12px rgba(225, 207, 170, 0.35), inset 0 1px 0 rgba(255, 255, 255, 0.1);
+    }
+    select.dsh-ph-btn option {
+      background: #0a163a; color: #f8f6f0;
+      font-family: Georgia, 'Songti SC', serif;
+    }
+
     /* ─── 主陈列区布局 ─── */
     .dsh-ph-layout {
       flex: 1; overflow: hidden; display: flex;

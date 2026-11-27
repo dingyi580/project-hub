@@ -111,26 +111,26 @@ export interface Config {
     /** 本机 DSH 的端口，采集器把数据投到这里。 */
     dshPort: number;
 }
-export declare const Config: z<Schemastery.ObjectS<{
-    autoArchive: z<boolean, boolean>;
-    archiveIntervalHours: z<number, number>;
-    gitSync: z<boolean, boolean>;
-    gitLookbackDays: z<number, number>;
-    gitScanDepth: z<number, number>;
-    hubSyncIntervalMin: z<number, number>;
-    autoCollectors: z<boolean, boolean>;
-    collectorIntervalMin: z<number, number>;
-    dshPort: z<number, number>;
-}>, Schemastery.ObjectT<{
-    autoArchive: z<boolean, boolean>;
-    archiveIntervalHours: z<number, number>;
-    gitSync: z<boolean, boolean>;
-    gitLookbackDays: z<number, number>;
-    gitScanDepth: z<number, number>;
-    hubSyncIntervalMin: z<number, number>;
-    autoCollectors: z<boolean, boolean>;
-    collectorIntervalMin: z<number, number>;
-    dshPort: z<number, number>;
-}>>;
+export declare const Config: z<Schemastery.ObjectS<NoInfer<{
+    autoArchive: z<boolean, boolean, "defined">;
+    archiveIntervalHours: z<number, number, "defined">;
+    gitSync: z<boolean, boolean, "defined">;
+    gitLookbackDays: z<number, number, "defined">;
+    gitScanDepth: z<number, number, "defined">;
+    hubSyncIntervalMin: z<number, number, "defined">;
+    autoCollectors: z<boolean, boolean, "defined">;
+    collectorIntervalMin: z<number, number, "defined">;
+    dshPort: z<number, number, "defined">;
+}>>, Schemastery.ObjectT<NoInfer<{
+    autoArchive: z<boolean, boolean, "defined">;
+    archiveIntervalHours: z<number, number, "defined">;
+    gitSync: z<boolean, boolean, "defined">;
+    gitLookbackDays: z<number, number, "defined">;
+    gitScanDepth: z<number, number, "defined">;
+    hubSyncIntervalMin: z<number, number, "defined">;
+    autoCollectors: z<boolean, boolean, "defined">;
+    collectorIntervalMin: z<number, number, "defined">;
+    dshPort: z<number, number, "defined">;
+}>>, "plain">;
 export declare function apply(ctx: AppContext, config: Config): void;
 export {};

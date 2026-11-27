@@ -10,6 +10,7 @@ const root = join(dirname(fileURLToPath(import.meta.url)), '..')
 
 const candidates = [
   join(root, 'node_modules', 'tsdown', 'dist', 'run.mjs'),
+  join(root, 'variants', 'ui-dreamcore', 'node_modules', 'tsdown', 'dist', 'run.mjs'),
   '/Users/madison/Downloads/dsh-deep-whale/maid-atelier/node_modules/tsdown/dist/run.mjs',
 ]
 
