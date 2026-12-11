@@ -2673,10 +2673,20 @@ async function handleApi(req, res) {
 		auth.deleteUser(name);
 		return ok(res);
 	}
-	if (method === "GET" && path === "/state") {
-		const visible = isAdmin ? null : usageHub.machinesOwnedBy(session.username);
+	const visibleProjects = () => {
+		if (isAdmin) return store.all();
+		const visible = usageHub.machinesOwnedBy(session.username);
 		const seeServerGit = session.role === "admin";
-		const mine = visible ? store.all().filter((p) => seeServerGit && p.origin === "git" || p.machines.some((m) => visible.has(m))) : store.all();
+		return store.all().filter((p) => seeServerGit && p.origin === "git" || p.machines.some((m) => visible.has(m)));
+	};
+	/** 按 id 取一个当前会话看得见的项目；看不见的与不存在的同样报「不存在」，不泄露存在性。 */
+	const findVisible = (id) => {
+		const p = visibleProjects().find((x) => x.id === id);
+		if (!p) throw new Error(`项目不存在: ${id}`);
+		return p;
+	};
+	if (method === "GET" && path === "/state") {
+		const mine = visibleProjects();
 		const want = String(url.searchParams.get("machine") ?? "").trim();
 		const onDevice = mine.filter((p) => p.machines.length > 0);
 		const unmachined = mine.filter((p) => p.machines.length === 0);
@@ -2691,12 +2701,11 @@ async function handleApi(req, res) {
 		});
 	}
 	if (method === "GET" && path === "/pulls") {
-		const refs = store.all().flatMap((p) => p.repos);
+		const refs = visibleProjects().flatMap((p) => p.repos);
 		return ok(res, { pulls: await pullsForRefs(refs) });
 	}
 	if (method === "GET" && path === "/project/pulls") {
-		const id = String(url.searchParams.get("id") ?? "");
-		const p = store.find(id);
+		const p = findVisible(String(url.searchParams.get("id") ?? ""));
 		return ok(res, { pulls: await pullsForRefs(p.repos) });
 	}
 	if (method === "GET" && path === "/providers") return ok(res, { providers: {
@@ -2745,8 +2754,7 @@ async function handleApi(req, res) {
 		return ok(res, { entry: store.addLog(String(body.id ?? ""), String(body.text ?? "")) });
 	}
 	if (method === "GET" && path === "/project/repos") {
-		const id = String(url.searchParams.get("id") ?? "");
-		const p = store.find(id);
+		const p = findVisible(String(url.searchParams.get("id") ?? ""));
 		const repos = (await Promise.all(p.repos.map((r) => getRepoSummaryCached(r)))).map((s) => ({
 			...s,
 			name: s.fullName,
