@@ -124,13 +124,25 @@ function emptyStore(): Store {
   return { seq: 0, projects: [], meta: { lastSyncAt: null } }
 }
 
+/**
+ * 读项目库。文件不存在 → 空库；文件存在但解析失败 → 抛错拒绝启动。
+ * 不能退回空库：下一次任何写入都会用空库把原文件整个覆盖掉。
+ */
 function loadStore(file: string): Store {
+  if (!existsSync(file)) return emptyStore()
+  let raw: any
   try {
-    const raw = JSON.parse(readFileSync(file, 'utf8'))
-    return { ...emptyStore(), ...raw, meta: { lastSyncAt: null, ...raw?.meta } }
-  } catch {
-    return emptyStore()
+    raw = JSON.parse(readFileSync(file, 'utf8'))
+  } catch (e) {
+    throw new Error(corruptFileMessage(file, e))
   }
+  return { ...emptyStore(), ...raw, meta: { lastSyncAt: null, ...raw?.meta } }
+}
+
+export function corruptFileMessage(file: string, cause: unknown): string {
+  const why = cause instanceof Error ? cause.message : String(cause)
+  return `数据文件无法解析: ${file}（${why}）。为避免覆盖已有数据，服务拒绝启动。` +
+    `请修复该文件或从备份恢复；确认要从空白开始，就先把它移走再启动。`
 }
 
 export class ProjectStore {

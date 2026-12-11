@@ -91,20 +91,29 @@ function emptyStore() {
 		meta: { lastSyncAt: null }
 	};
 }
+/**
+* 读项目库。文件不存在 → 空库；文件存在但解析失败 → 抛错拒绝启动。
+* 不能退回空库：下一次任何写入都会用空库把原文件整个覆盖掉。
+*/
 function loadStore(file) {
+	if (!existsSync(file)) return emptyStore();
+	let raw;
 	try {
-		const raw = JSON.parse(readFileSync(file, "utf8"));
-		return {
-			...emptyStore(),
-			...raw,
-			meta: {
-				lastSyncAt: null,
-				...raw?.meta
-			}
-		};
-	} catch {
-		return emptyStore();
+		raw = JSON.parse(readFileSync(file, "utf8"));
+	} catch (e) {
+		throw new Error(corruptFileMessage(file, e));
 	}
+	return {
+		...emptyStore(),
+		...raw,
+		meta: {
+			lastSyncAt: null,
+			...raw?.meta
+		}
+	};
+}
+function corruptFileMessage(file, cause) {
+	return `数据文件无法解析: ${file}（${cause instanceof Error ? cause.message : String(cause)}）。为避免覆盖已有数据，服务拒绝启动。请修复该文件或从备份恢复；确认要从空白开始，就先把它移走再启动。`;
 }
 var ProjectStore = class {
 	file;
@@ -351,7 +360,12 @@ var Auth = class {
 		this.ttlMs = ttlMs;
 		mkdirSync(dataDir, { recursive: true });
 		if (existsSync(this.credFile)) {
-			const raw = readJson(this.credFile);
+			let raw;
+			try {
+				raw = JSON.parse(readFileSync(this.credFile, "utf8"));
+			} catch (e) {
+				throw new Error(corruptFileMessage(this.credFile, e));
+			}
 			if (raw?.version === 2 && Array.isArray(raw.users)) {
 				for (const u of raw.users) if (u?.username && u.salt && u.hash) this.users.set(String(u.username), {
 					username: String(u.username),
@@ -369,7 +383,7 @@ var Auth = class {
 					updatedAt: (/* @__PURE__ */ new Date()).toISOString()
 				});
 				this.persist();
-			}
+			} else throw new Error(corruptFileMessage(this.credFile, /* @__PURE__ */ new Error("既不是 v2 也不是 v1 凭据格式")));
 		}
 		if (this.users.size === 0) {
 			const password = initialPassword && initialPassword.length >= 6 ? initialPassword : randomHex(8);
