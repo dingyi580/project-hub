@@ -196,6 +196,7 @@ export class Auth {
     this.users.delete(username)
     for (const [t, s] of this.sessions) if (s.user === username) this.sessions.delete(t)
     this.persist()
+    this.persistSessions()
   }
 
   listUsers(): Array<{ username: string; role: Role; updatedAt: string }> {
