@@ -1,5 +1,5 @@
-// 构建入口：优先用仓库本地 tsdown；本地没有时回退到 maid-atelier 里的 tsdown
-// （本仓库零运行时依赖，构建工具不必 vendor 进来）。
+// 构建入口：用仓库 devDependencies 里的 tsdown（npm install 之后就在），
+// 需要换版本/换实现时用 TSDOWN_RUN 覆盖。
 import { spawnSync } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { readFileSync } from 'node:fs'
@@ -8,19 +8,11 @@ import { fileURLToPath } from 'node:url'
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..')
 
-const candidates = [
-  join(root, 'node_modules', 'tsdown', 'dist', 'run.mjs'),
-  join(root, 'variants', 'ui-dreamcore', 'node_modules', 'tsdown', 'dist', 'run.mjs'),
-  '/Users/madison/Downloads/dsh-deep-whale/maid-atelier/node_modules/tsdown/dist/run.mjs',
-]
-
-let entry = candidates.find((p) => existsSync(p)) ?? null
+const local = join(root, 'node_modules', 'tsdown', 'dist', 'run.mjs')
+let entry = existsSync(local) ? local : null
+if (!entry && process.env.TSDOWN_RUN && existsSync(process.env.TSDOWN_RUN)) entry = process.env.TSDOWN_RUN
 if (!entry) {
-  // 从环境变量里找备选路径
-  if (process.env.TSDOWN_RUN && existsSync(process.env.TSDOWN_RUN)) entry = process.env.TSDOWN_RUN
-}
-if (!entry) {
-  console.error('未找到 tsdown：请 npm i -D tsdown，或设置 TSDOWN_RUN 指向 tsdown/dist/run.mjs')
+  console.error('未找到 tsdown：请先 npm install，或设置 TSDOWN_RUN 指向 tsdown/dist/run.mjs')
   process.exit(1)
 }
 

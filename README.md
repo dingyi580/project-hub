@@ -31,14 +31,15 @@ data/                   运行数据（projects.json / auth.json / sessions.json
 ## 本地开发
 
 ```sh
+npm install          # tsdown / typescript / @types/node，仅构建用，运行时零依赖
 npm run build        # 或 node scripts/build.mjs —— 打包 server + web
 npm run typecheck    # tsc --noEmit
 PORT=8787 AUTH_USER=admin AUTH_PASSWORD=xxxx node dist/server.js
 ```
 
-构建工具用的是 tsdown；本仓库没有 vendor 依赖，`scripts/build.mjs` 会
-回退到 `~/Downloads/dsh-deep-whale/maid-atelier` 里的 tsdown，或用
-`TSDOWN_RUN=` 指定。想完全自持就 `npm i -D tsdown typescript @types/node`。
+构建产物 `dist/server.js` 和 `web/main.js` 随仓库提交；改了 `server/` 或
+`web-src/` 后要重新构建一起提交。tsdown 版本以 `package-lock.json` 为准，
+需要换版本时用 `TSDOWN_RUN=` 指向别的 `tsdown/dist/run.mjs`。
 
 ## 配置
 
