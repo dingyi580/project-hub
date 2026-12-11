@@ -1,0 +1,25 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run build
+      # dist/server.js 与 web/main.js 随仓库提交（Docker 零 npm install 直用），
+      # 所以它们必须和 src 对得上：本地构建后忘提交，这里会拦下。
+      - name: build artifacts are in sync with src/
+        run: git diff --exit-code -- dist web
+      # 采集器是零依赖 Python，至少保证语法可编译
+      - name: collectors compile
+        run: python3 -m compileall -q dsh/collectors
