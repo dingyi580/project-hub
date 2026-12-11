@@ -342,15 +342,26 @@ interface ProjectSyncReport {
 async function syncProject(p: Project, opts: { full?: boolean } = {}): Promise<ProjectSyncReport> {
   const known = store.knownHashes(p.id)
   const { commits, outcomes } = await syncer.collect(p, known, opts)
+  // collect 期间可能有设备推送或另一轮同步写进了同样的提交：落盘前按最新的 hash 集合再去重一次
+  let fresh: Set<string>
+  try {
+    fresh = store.knownHashes(p.id)
+  } catch {
+    return { id: p.id, name: p.name, added: 0, outcomes } // 项目在同步期间被删
+  }
+  let added = 0
   for (const c of commits) {
+    if (fresh.has(c.hash)) continue
+    fresh.add(c.hash)
     try {
       store.addLog(p.id, commitText(c), 'git-commit', c)
+      added += 1
     } catch { /* 项目可能刚被删 */ }
   }
   if (p.repos.length > 0) {
     store.update(p.id, { lastGitSyncAt: new Date().toISOString() })
   }
-  return { id: p.id, name: p.name, added: commits.length, outcomes }
+  return { id: p.id, name: p.name, added, outcomes }
 }
 
 /**
@@ -623,8 +634,11 @@ async function handleApi(req: IncomingMessage, res: ServerResponse): Promise<voi
 
   // dsh 前端兼容：会话归档在服务器上没有对象，空转成功
   if (method === 'POST' && path === '/archive') {
+    // 已有同步在跑（定时 / 手动）就不再叠一轮，与 /sync 一样回 409
+    if (syncer.isRunning()) return fail(res, 409, '已有同步在进行中')
     let git: { added: number } = { added: 0 }
-    try { git = await syncAllProjects() } catch { /* 同步失败不影响应答 */ }
+    syncer.setRunning(true)
+    try { git = await syncAllProjects() } catch { /* 同步失败不影响应答 */ } finally { syncer.setRunning(false) }
     return ok(res, { archived: 0, unassigned: 0, gitAdded: git.added, repos: 0, skipped: false })
   }
 
@@ -673,8 +687,14 @@ async function handleApi(req: IncomingMessage, res: ServerResponse): Promise<voi
   if (method === 'POST' && path === '/project/sync') {
     const body = await readBody(req)
     const p = store.find(String(body.id ?? ''))
-    const report = await syncProject(p, { full: Boolean(body.full) })
-    return ok(res, { added: report.added, repos: report.outcomes.filter((o) => o.ok).length, outcomes: report.outcomes })
+    if (syncer.isRunning()) return fail(res, 409, '已有同步在进行中')
+    syncer.setRunning(true)
+    try {
+      const report = await syncProject(p, { full: Boolean(body.full) })
+      return ok(res, { added: report.added, repos: report.outcomes.filter((o) => o.ok).length, outcomes: report.outcomes })
+    } finally {
+      syncer.setRunning(false)
+    }
   }
 
   if (method === 'POST' && path === '/sync') {

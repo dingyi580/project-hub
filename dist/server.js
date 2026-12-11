@@ -2470,14 +2470,31 @@ async function getRepoSummaryCached(ref) {
 async function syncProject(p, opts = {}) {
 	const known = store.knownHashes(p.id);
 	const { commits, outcomes } = await syncer.collect(p, known, opts);
-	for (const c of commits) try {
-		store.addLog(p.id, commitText(c), "git-commit", c);
-	} catch {}
+	let fresh;
+	try {
+		fresh = store.knownHashes(p.id);
+	} catch {
+		return {
+			id: p.id,
+			name: p.name,
+			added: 0,
+			outcomes
+		};
+	}
+	let added = 0;
+	for (const c of commits) {
+		if (fresh.has(c.hash)) continue;
+		fresh.add(c.hash);
+		try {
+			store.addLog(p.id, commitText(c), "git-commit", c);
+			added += 1;
+		} catch {}
+	}
 	if (p.repos.length > 0) store.update(p.id, { lastGitSyncAt: (/* @__PURE__ */ new Date()).toISOString() });
 	return {
 		id: p.id,
 		name: p.name,
-		added: commits.length,
+		added,
 		outcomes
 	};
 }
@@ -2715,10 +2732,14 @@ async function handleApi(req, res) {
 		title: m.title
 	})) });
 	if (method === "POST" && path === "/archive") {
+		if (syncer.isRunning()) return fail(res, 409, "已有同步在进行中");
 		let git = { added: 0 };
+		syncer.setRunning(true);
 		try {
 			git = await syncAllProjects();
-		} catch {}
+		} catch {} finally {
+			syncer.setRunning(false);
+		}
 		return ok(res, {
 			archived: 0,
 			unassigned: 0,
@@ -2764,12 +2785,19 @@ async function handleApi(req, res) {
 	}
 	if (method === "POST" && path === "/project/sync") {
 		const body = await readBody(req);
-		const report = await syncProject(store.find(String(body.id ?? "")), { full: Boolean(body.full) });
-		return ok(res, {
-			added: report.added,
-			repos: report.outcomes.filter((o) => o.ok).length,
-			outcomes: report.outcomes
-		});
+		const p = store.find(String(body.id ?? ""));
+		if (syncer.isRunning()) return fail(res, 409, "已有同步在进行中");
+		syncer.setRunning(true);
+		try {
+			const report = await syncProject(p, { full: Boolean(body.full) });
+			return ok(res, {
+				added: report.added,
+				repos: report.outcomes.filter((o) => o.ok).length,
+				outcomes: report.outcomes
+			});
+		} finally {
+			syncer.setRunning(false);
+		}
 	}
 	if (method === "POST" && path === "/sync") {
 		const body = await readBody(req);
