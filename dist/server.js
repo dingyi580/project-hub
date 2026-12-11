@@ -419,7 +419,11 @@ var Auth = class {
 		const got = Buffer.from(hashPassword(password, u.salt), "hex");
 		return expect.length === got.length && timingSafeEqual(expect, got) ? u : null;
 	}
-	changePassword(username, oldPassword, newPassword) {
+	/**
+	* 改密。成功后吊销该用户的其它面板会话（保留发起改密的这一枚），
+	* 防止密码泄露后旧 cookie 继续有效。设备会话不动：它们由用量中枢按设备吊销。
+	*/
+	changePassword(username, oldPassword, newPassword, keepToken) {
 		const u = this.users.get(username);
 		if (!u) throw new Error("账户不存在");
 		if (!this.verify(username, oldPassword)) throw new Error("原密码不正确");
@@ -428,6 +432,12 @@ var Auth = class {
 		u.hash = hashPassword(newPassword, u.salt);
 		u.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
 		this.persist();
+		let removed = 0;
+		for (const [t, s] of this.sessions) if (s.user === username && !s.device && t !== keepToken) {
+			this.sessions.delete(t);
+			removed += 1;
+		}
+		if (removed) this.persistSessions();
 	}
 	/** 新建/更新账户（仅 admin 调用）。 */
 	upsertUser(username, password, role) {
@@ -2654,7 +2664,7 @@ async function handleApi(req, res) {
 	});
 	if (method === "POST" && path === "/auth/password") {
 		const body = await readBody(req);
-		auth.changePassword(session.username, String(body.oldPassword ?? ""), String(body.newPassword ?? ""));
+		auth.changePassword(session.username, String(body.oldPassword ?? ""), String(body.newPassword ?? ""), readCookie(req, COOKIE_NAME));
 		return ok(res);
 	}
 	if (isAdmin && method === "GET" && path === "/users") return ok(res, { users: auth.listUsers() });

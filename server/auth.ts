@@ -152,7 +152,11 @@ export class Auth {
     return ok ? u : null
   }
 
-  changePassword(username: string, oldPassword: string, newPassword: string): void {
+  /**
+   * 改密。成功后吊销该用户的其它面板会话（保留发起改密的这一枚），
+   * 防止密码泄露后旧 cookie 继续有效。设备会话不动：它们由用量中枢按设备吊销。
+   */
+  changePassword(username: string, oldPassword: string, newPassword: string, keepToken?: string): void {
     const u = this.users.get(username)
     if (!u) throw new Error('账户不存在')
     if (!this.verify(username, oldPassword)) throw new Error('原密码不正确')
@@ -161,6 +165,11 @@ export class Auth {
     u.hash = hashPassword(newPassword, u.salt)
     u.updatedAt = new Date().toISOString()
     this.persist()
+    let removed = 0
+    for (const [t, s] of this.sessions) {
+      if (s.user === username && !s.device && t !== keepToken) { this.sessions.delete(t); removed += 1 }
+    }
+    if (removed) this.persistSessions()
   }
 
   /** 新建/更新账户（仅 admin 调用）。 */
