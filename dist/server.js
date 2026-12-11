@@ -18,7 +18,7 @@ function loadConfig(env = process.env) {
 		sessionTtlHours: int(env.SESSION_TTL_HOURS, 168, 1, 8760),
 		cookieSecure: env.COOKIE_SECURE === "true",
 		trustProxy: env.TRUST_PROXY === "true",
-		syncIntervalMin: int(env.SYNC_INTERVAL_MIN, 15, 5, 1440),
+		syncIntervalMin: env.SYNC_INTERVAL_MIN?.trim() === "0" ? 0 : int(env.SYNC_INTERVAL_MIN, 15, 5, 1440),
 		gitLookbackDays: int(env.GIT_LOOKBACK_DAYS, 30, 1, 3650),
 		syncDetailMax: int(env.SYNC_DETAIL_MAX, 60, 0, 500),
 		giteeToken: (env.GITEE_TOKEN || "").trim(),
