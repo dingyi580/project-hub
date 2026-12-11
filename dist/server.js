@@ -2350,7 +2350,7 @@ function switcherWidget() {
   var m=document.createElement('div');m.className='phvs-menu';
   var uis=[],pulls=[];
   function path(){return location.pathname.replace(/\\/$/,'')}
-  function esc(s){return String(s).replace(/</g,'&lt;')}
+  function esc(s){return String(s).replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]})}
   function ago(iso){var s=(Date.now()-Date.parse(iso))/1000;if(s<3600)return Math.max(1,s/60|0)+' 分钟前';if(s<86400)return (s/3600|0)+' 小时前';return (s/86400|0)+' 天前'}
   function render(){
     var html='';
@@ -2368,7 +2368,7 @@ function switcherWidget() {
     var cur=path();
     uis.forEach(function(u){
       var on=cur===u.path.replace(/\\/$/,'');
-      html+='<div class="phvs-item'+(on?' on':'')+'" data-p="'+u.path+'"><span>'+esc(u.label)+'</span><span style="opacity:.45;font-size:11px">'+(u.path==='/'?'默认':u.path)+'</span></div>';
+      html+='<div class="phvs-item'+(on?' on':'')+'" data-p="'+esc(u.path)+'"><span>'+esc(u.label)+'</span><span style="opacity:.45;font-size:11px">'+(u.path==='/'?'默认':u.path)+'</span></div>';
     });
     m.innerHTML=html;
     m.querySelectorAll('.phvs-item').forEach(function(i){i.onclick=function(){location.href=i.getAttribute('data-p')}});
