@@ -542,7 +542,7 @@ async function handleApi(req: IncomingMessage, res: ServerResponse): Promise<voi
 
   if (method === 'POST' && path === '/auth/password') {
     const body = await readBody(req)
-    auth.changePassword(session.username, String(body.oldPassword ?? ''), String(body.newPassword ?? ''))
+    auth.changePassword(session.username, String(body.oldPassword ?? ''), String(body.newPassword ?? ''), readCookie(req, COOKIE_NAME))
     return ok(res)
   }
 
