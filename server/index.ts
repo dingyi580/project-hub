@@ -563,16 +563,26 @@ async function handleApi(req: IncomingMessage, res: ServerResponse): Promise<voi
     return ok(res)
   }
 
-  if (method === 'GET' && path === '/state') {
-    // 可见边界按账号算：管理员面板看全部，其他会话（含各机的设备会话）
-    // 只看自己名下机器上的项目 + 服务端自己从 Git 拉的那批。
-    const visible = isAdmin ? null : usageHub.machinesOwnedBy(session.username)
+  // 可见边界按账号算：管理员面板看全部，其他会话（含各机的设备会话）
+  // 只看自己名下机器上的项目 + 服务端自己从 Git 拉的那批。
+  // /state、/pulls、/project/* 共用这一份，免得某条路由漏了过滤把别人的仓库带出去。
+  const visibleProjects = (): Project[] => {
+    if (isAdmin) return store.all()
+    const visible = usageHub.machinesOwnedBy(session.username)
     // git 项目是服务端自己从远端拉的，算服务端的家底：viewer 账号只配看自己机器上的，
     // 别把管理员的仓库清单顺带漏出去。
     const seeServerGit = session.role === 'admin'
-    const mine = visible
-      ? store.all().filter((p) => (seeServerGit && p.origin === 'git') || p.machines.some((m) => visible.has(m)))
-      : store.all()
+    return store.all().filter((p) => (seeServerGit && p.origin === 'git') || p.machines.some((m) => visible.has(m)))
+  }
+  /** 按 id 取一个当前会话看得见的项目；看不见的与不存在的同样报「不存在」，不泄露存在性。 */
+  const findVisible = (id: string): Project => {
+    const p = visibleProjects().find((x) => x.id === id)
+    if (!p) throw new Error(`项目不存在: ${id}`)
+    return p
+  }
+
+  if (method === 'GET' && path === '/state') {
+    const mine = visibleProjects()
     // 三档，别混：
     //   ALL_PROJECTS  家底全集，落了机器的 + 服务端自己从远端拉还没落机的
     //   ''（默认）     「全部设备」——只算落到机器上的，这样它才等于各台相加
@@ -597,13 +607,13 @@ async function handleApi(req: IncomingMessage, res: ServerResponse): Promise<voi
   }
 
   if (method === 'GET' && path === '/pulls') {
-    const refs = store.all().flatMap((p) => p.repos)
+    const refs = visibleProjects().flatMap((p) => p.repos)
     return ok(res, { pulls: await pullsForRefs(refs) })
   }
 
   if (method === 'GET' && path === '/project/pulls') {
     const id = String(url.searchParams.get('id') ?? '')
-    const p = store.find(id)
+    const p = findVisible(id)
     return ok(res, { pulls: await pullsForRefs(p.repos) })
   }
 
@@ -651,7 +661,7 @@ async function handleApi(req: IncomingMessage, res: ServerResponse): Promise<voi
 
   if (method === 'GET' && path === '/project/repos') {
     const id = String(url.searchParams.get('id') ?? '')
-    const p = store.find(id)
+    const p = findVisible(id)
     const summaries = await Promise.all(p.repos.map((r) => getRepoSummaryCached(r)))
     // dsh 前端兼容字段：path/name/branch/dirty/ahead/behind（dsh 客户端按这些渲染仓库卡）
     const repos = summaries.map((s: any) => ({
