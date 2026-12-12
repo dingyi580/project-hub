@@ -458,6 +458,7 @@ var Auth = class {
 		this.users.delete(username);
 		for (const [t, s] of this.sessions) if (s.user === username) this.sessions.delete(t);
 		this.persist();
+		this.persistSessions();
 	}
 	listUsers() {
 		return [...this.users.values()].map((u) => ({
