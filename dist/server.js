@@ -43,23 +43,31 @@ function repoFullName(r) {
 function serializeRepo(r) {
 	return `${r.provider}:${r.owner}/${r.repo}`;
 }
-/** 解析用户输入：完整 URL（可带 .git）或 gitee:owner/repo / github:owner/repo 缩写。 */
+/** 仓库页面下的常见子路径：粘贴浏览器地址时一律截到仓库根。 */
+const REPO_SUBPATH = /\/(?:tree|blob|commit|commits|pull|pulls|issues|releases|actions|wiki|settings|branches|tags)(\/|$)/i;
+/**
+* 解析用户输入：完整 URL（可带 .git、子路径、query、hash）或
+* gitee:owner/repo / github:owner/repo 缩写。
+* 浏览器地址栏里复制出来的常见形态——/tree/<分支>、?tab=…、#readme——都指回仓库根。
+*/
 function parseRepoRef(input) {
 	const v = (input || "").trim();
 	if (!v) return null;
-	let m = v.match(/^https?:\/\/(?:www\.)?gitee\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?\/?$/i);
-	if (m) return {
-		provider: "gitee",
-		owner: m[1],
-		repo: m[2]
-	};
-	m = v.match(/^https?:\/\/(?:www\.)?github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?\/?$/i);
-	if (m) return {
-		provider: "github",
-		owner: m[1],
-		repo: m[2]
-	};
-	m = v.match(/^(gitee|github)[:/]([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?$/i);
+	const url = v.match(/^https?:\/\/(?:www\.)?(gitee|github)\.com\/(.+)$/i);
+	if (url) {
+		let path = url[2].split(/[?#]/, 1)[0];
+		const sub = path.match(REPO_SUBPATH);
+		if (sub) path = path.slice(0, sub.index);
+		const pair = /^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?\/?$/;
+		const m = path.match(pair) ?? url[2].split(/[?#]/, 1)[0].replace(/\/+$/, "").match(pair);
+		if (m) return {
+			provider: url[1].toLowerCase(),
+			owner: m[1],
+			repo: m[2]
+		};
+		return null;
+	}
+	const m = v.match(/^(gitee|github)[:/]([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?$/i);
 	if (m) return {
 		provider: m[1].toLowerCase(),
 		owner: m[2],
