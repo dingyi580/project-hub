@@ -1,6 +1,7 @@
 import { randomBytes, scryptSync, timingSafeEqual } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
+import { corruptFileMessage } from './store'
 
 /**
  * 多账户鉴权：
@@ -74,7 +75,13 @@ export class Auth {
     mkdirSync(dataDir, { recursive: true })
 
     if (existsSync(this.credFile)) {
-      const raw = readJson<any>(this.credFile)
+      let raw: any
+      try {
+        raw = JSON.parse(readFileSync(this.credFile, 'utf8'))
+      } catch (e) {
+        // 退回「无账户」会生成新的随机 admin 并覆盖原文件，所有账户一起丢失
+        throw new Error(corruptFileMessage(this.credFile, e))
+      }
       if (raw?.version === 2 && Array.isArray(raw.users)) {
         for (const u of raw.users) {
           if (u?.username && u.salt && u.hash) {
@@ -97,6 +104,8 @@ export class Auth {
           updatedAt: new Date().toISOString(),
         })
         this.persist()
+      } else {
+        throw new Error(corruptFileMessage(this.credFile, new Error('既不是 v2 也不是 v1 凭据格式')))
       }
     }
 
