@@ -13,5 +13,10 @@
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "start": "node dist/server.js",
     "dev": "node scripts/dev.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "22.20.8",
+    "tsdown": "0.22.14",
+    "typescript": "5.9.3"
   }
 }
