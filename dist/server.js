@@ -2,7 +2,7 @@ import { createServer } from "node:http";
 import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { createHash, randomBytes, scryptSync, timingSafeEqual } from "node:crypto";
-//#region server/config.ts
+// server/config.ts
 function int(v, dflt, min, max) {
 	const n = Number(v);
 	return Number.isFinite(n) ? Math.max(min, Math.min(max, Math.floor(n))) : dflt;
@@ -29,8 +29,7 @@ function loadConfig(env = process.env) {
 		githubApi: (env.GITHUB_API || "https://api.github.com").replace(/\/+$/, "")
 	};
 }
-//#endregion
-//#region server/store.ts
+// server/store.ts
 const STATUSES = [
 	"idea",
 	"active",
@@ -329,8 +328,7 @@ function openStore(dataDir) {
 	mkdirSync(dataDir, { recursive: true });
 	return new ProjectStore(join(dataDir, "projects.json"));
 }
-//#endregion
-//#region server/auth.ts
+// server/auth.ts
 const SCRYPT_KEYLEN = 64;
 const LOCK_FAILS = 8;
 const LOCK_MS = 6e5;
@@ -581,8 +579,7 @@ var Auth = class {
 		this.attempts.set(key, a);
 	}
 };
-//#endregion
-//#region server/providers/http.ts
+// server/providers/http.ts
 /** 两个 Git 托管源共用的形状与 HTTP 帮手（超时 + 重试 + 分页惯例）。 */
 var HttpError = class extends Error {
 	status;
@@ -659,8 +656,7 @@ function friendlyError(e, providerLabel) {
 	}
 	return `${providerLabel} 请求失败: ${e instanceof Error ? e.message : String(e)}`;
 }
-//#endregion
-//#region server/git-sync.ts
+// server/git-sync.ts
 /**
 * 同步引擎：把绑定仓库的新提交收集成 CommitInfo[]（不改 store，写入由调用方做）。
 *  - 水位线：项目 lastGitSyncAt，往前留 24h 重叠窗口，配合 hash 去重防漏拉
@@ -783,8 +779,7 @@ function createSyncer(cfg, providers) {
 		}
 	};
 }
-//#endregion
-//#region server/providers/gitee.ts
+// server/providers/gitee.ts
 const PAGE_CAP$1 = 10;
 function createGiteeProvider(token, apiBase) {
 	const headers = { accept: "application/json" };
@@ -911,8 +906,7 @@ function createGiteeProvider(token, apiBase) {
 		}
 	};
 }
-//#endregion
-//#region server/providers/github.ts
+// server/providers/github.ts
 const PAGE_CAP = 10;
 function createGithubProvider(token, apiBase) {
 	const headers = {
@@ -2216,8 +2210,7 @@ function createUsageHub(dataDir) {
 		eventsCount: () => seenIds.size
 	};
 }
-//#endregion
-//#region server/index.ts
+// server/index.ts
 /**
 * project-hub 独立服务：
 *  GET  / + /main.js + /favicon.svg        静态面板（登录页由前端渲染）
@@ -2946,5 +2939,4 @@ for (const sig of ["SIGTERM", "SIGINT"]) process.on(sig, () => {
 	server.close(() => process.exit(0));
 	setTimeout(() => process.exit(0), 3e3).unref();
 });
-//#endregion
 export {};
